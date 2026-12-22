@@ -50,22 +50,22 @@ function completeJobProforma(PDO $pdo, int $jobId, ?int $momentId = null): ?int
         $stmt->execute(['id' => $jobId]);
         $job = $stmt->fetch();
         if (!$job) throw new RuntimeException('Commessa non trovata.');
+        $stmt = $pdo->prepare('SELECT * FROM commessa_momenti_lavorazione WHERE commessa_id=:id AND attivo=1 ORDER BY data_momento,id FOR UPDATE');
+        $stmt->execute(['id' => $jobId]);
+        $lines = $stmt->fetchAll();
+        if ($momentId !== null && !in_array($momentId, array_column($lines, 'id'))) throw new RuntimeException('Momento non trovato.');
         $stmt = $pdo->prepare('SELECT id FROM proforme WHERE commessa_id=:id');
         $stmt->execute(['id' => $jobId]);
         if ($existing = $stmt->fetchColumn()) { $pdo->commit(); return (int)$existing; }
         $stmt = $pdo->prepare('SELECT COUNT(*) FROM fatture WHERE commessa_id=:id');
         $stmt->execute(['id' => $jobId]);
         if ((int)$stmt->fetchColumn() > 0) throw new RuntimeException('La commessa ha già fatture emesse: nessuna nuova Pro-Forma generata.');
-        $stmt = $pdo->prepare('SELECT * FROM commessa_momenti_lavorazione WHERE commessa_id=:id ORDER BY data_momento,id FOR UPDATE');
-        $stmt->execute(['id' => $jobId]);
-        $lines = $stmt->fetchAll();
         if (!$lines) throw new RuntimeException('La commessa non contiene momenti da riepilogare.');
-        if ($momentId !== null && !in_array($momentId, array_column($lines, 'id'))) throw new RuntimeException('Momento non trovato.');
-        $sql = 'UPDATE commessa_momenti_lavorazione SET completato=1, completato_il=COALESCE(completato_il,NOW()) WHERE commessa_id=:id';
+        $sql = 'UPDATE commessa_momenti_lavorazione SET completato=1, completato_il=COALESCE(completato_il,NOW()) WHERE commessa_id=:id AND attivo=1';
         $params = ['id' => $jobId];
         if ($momentId !== null) { $sql .= ' AND id=:momento'; $params['momento'] = $momentId; }
         $pdo->prepare($sql)->execute($params);
-        $stmt = $pdo->prepare('SELECT COUNT(*) FROM commessa_momenti_lavorazione WHERE commessa_id=:id AND completato=0');
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM commessa_momenti_lavorazione WHERE commessa_id=:id AND attivo=1 AND completato=0');
         $stmt->execute(['id' => $jobId]);
         if ((int)$stmt->fetchColumn() > 0) { $pdo->commit(); return null; }
         $stmt = $pdo->prepare('SELECT a.* FROM commesse c JOIN offerte o ON o.id=c.offerta_id JOIN aziende a ON a.id=COALESCE(c.azienda_cliente_id,o.azienda_id) WHERE c.id=:id');

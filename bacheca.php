@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/assegnazione.php';
 
 if (!isLoggedIn()) {
     header('Location: login.php');
@@ -12,137 +13,33 @@ $current = currentUser();
 $utenteId = (int) ($current['id'] ?? 0);
 $nomeCompleto = trim((string) ($current['nome_completo'] ?? ''));
 
-$ruoli = [];
-if ((bool) $pdo->query("SHOW TABLES LIKE 'utenti_ruoli'")->fetchColumn()) {
-    $stmtRuoli = $pdo->prepare('SELECT ruolo FROM utenti_ruoli WHERE utente_id = :utente_id');
-    $stmtRuoli->execute([':utente_id' => $utenteId]);
-    $ruoli = array_column($stmtRuoli->fetchAll(), 'ruolo');
-}
-if (!$ruoli && !empty($current['ruolo'])) {
-    $ruoli = [(string) $current['ruolo']];
-}
-
+ensureAssignmentSchema($pdo);
+$ruoli = assignmentRoles($pdo, $utenteId);
 $isConsulente = in_array('Consulente', $ruoli, true);
-$isResponsabileArea = in_array('Responsabile di Area', $ruoli, true);
-$isAdminOrArea = in_array('Amministratore', $ruoli, true) || in_array('Responsabile di Area', $ruoli, true);
-
-// Link new assignments to a user ID; retain names for existing reports and legacy jobs.
-if (!(bool)$pdo->query("SHOW COLUMNS FROM commesse LIKE 'consulente_utente_id'")->fetch()) {
-    $pdo->exec("ALTER TABLE commesse ADD COLUMN consulente_utente_id INT UNSIGNED NULL,
-        ADD CONSTRAINT fk_commessa_consulente_utente FOREIGN KEY (consulente_utente_id) REFERENCES utenti(id) ON DELETE SET NULL");
-}
-
-$consulentiDisponibili = [];
-if ($isAdminOrArea && (bool) $pdo->query("SHOW TABLES LIKE 'utenti'")->fetchColumn()) {
-    if ((bool) $pdo->query("SHOW TABLES LIKE 'utenti_ruoli'")->fetchColumn()) {
-        $righeConsulenti = $pdo->query(
-            "SELECT DISTINCT u.id, u.nome, u.cognome
-             FROM utenti u
-             LEFT JOIN utenti_ruoli ur ON ur.utente_id = u.id
-             WHERE (ur.ruolo = 'Consulente' OR u.ruolo = 'Consulente') AND u.attivo = 1
-             ORDER BY u.nome, u.cognome"
-        )->fetchAll();
-    } else {
-        $righeConsulenti = $pdo->query(
-            "SELECT id, nome, cognome FROM utenti WHERE ruolo = 'Consulente' AND attivo = 1 ORDER BY nome, cognome"
-        )->fetchAll();
-    }
-    foreach ($righeConsulenti as $rigaConsulente) {
-        $nomeConsulente = trim(($rigaConsulente['nome'] ?? '') . ' ' . ($rigaConsulente['cognome'] ?? ''));
-        if ($nomeConsulente !== '') {
-            $consulentiDisponibili[(int)$rigaConsulente['id']] = $nomeConsulente;
-        }
-    }
-}
-
-if (empty($_SESSION['csrf_token_bacheca'])) {
-    $_SESSION['csrf_token_bacheca'] = bin2hex(random_bytes(32));
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['azione'] ?? '') === 'assegna_consulente') {
-    if (!$isAdminOrArea) {
-        http_response_code(403);
-        exit('Operazione non autorizzata.');
-    }
-    if (!hash_equals($_SESSION['csrf_token_bacheca'], (string) ($_POST['csrf_token'] ?? ''))) {
-        http_response_code(403);
-        exit('Richiesta non valida.');
-    }
-
-    $commessaId = (int) ($_POST['commessa_id'] ?? 0);
-    $consulenteId = (int)($_POST['consulente_utente_id'] ?? 0);
-    if ($commessaId <= 0 || !isset($consulentiDisponibili[$consulenteId])) {
-        $_SESSION['bacheca_errore'] = 'Seleziona un consulente valido.';
-    } else {
-        $consulenteIncaricato = $consulentiDisponibili[$consulenteId];
-        $pdo->beginTransaction();
-        try {
-            $stmtCommessa = $pdo->prepare(
-                "SELECT o.id AS offerta_id
-                 FROM commesse c INNER JOIN offerte o ON o.id = c.offerta_id
-                 WHERE c.id = :commessa_id
-                   AND o.stato = 'Aggiudicata'
-                   AND (o.consulente_incaricato IS NULL OR TRIM(o.consulente_incaricato) = '')
-                 FOR UPDATE"
-            );
-            $stmtCommessa->execute([':commessa_id' => $commessaId]);
-            $offertaId = (int) $stmtCommessa->fetchColumn();
-            if ($offertaId <= 0) {
-                throw new RuntimeException('Commessa aggiudicata non trovata.');
-            }
-            $pdo->prepare('UPDATE offerte SET consulente_incaricato = :consulente WHERE id = :id')->execute([
-                ':consulente' => $consulenteIncaricato,
-                ':id' => $offertaId,
-            ]);
-            $pdo->prepare(
-                'UPDATE commesse SET consulente_nome = :consulente, consulente_codice = :codice, consulente_utente_id = :consulente_id WHERE id = :id'
-            )->execute([
-                ':consulente' => $consulenteIncaricato,
-                ':codice' => substr($consulenteIncaricato, 0, 2),
-                ':id' => $commessaId,
-                ':consulente_id' => $consulenteId,
-            ]);
-            $pdo->commit();
-            $_SESSION['bacheca_successo'] = 'Consulente incaricato aggiornato correttamente.';
-        } catch (Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            $_SESSION['bacheca_errore'] = $e->getMessage();
-        }
-    }
-    header('Location: bacheca.php');
-    exit;
-}
-
-$messaggioSuccesso = $_SESSION['bacheca_successo'] ?? null;
-$messaggioErrore = $_SESSION['bacheca_errore'] ?? null;
-unset($_SESSION['bacheca_successo'], $_SESSION['bacheca_errore']);
+$isAdminOrArea = canAssignConsultant($ruoli);
+[$messaggioSuccesso, $messaggioErrore] = handleAssignment($pdo, $isAdminOrArea);
+$consulentiDisponibili = $isAdminOrArea ? availableConsultants($pdo) : [];
+$hasJobs = $pdo->query("SHOW TABLES LIKE 'commesse'")->fetchColumn()
+    && $pdo->query('SELECT 1 FROM commesse LIMIT 1')->fetchColumn();
 
 $commesseVisibili = [];
-if ($isConsulente && !$isAdminOrArea && $nomeCompleto !== '' && (bool) $pdo->query("SHOW TABLES LIKE 'commesse'")->fetchColumn()) {
+if ($isConsulente && $hasJobs) {
     $sqlCommesse =
-        'SELECT c.*, o.protocollo AS offerta_protocollo, o.servizio, o.stato,
+        'SELECT c.id, c.protocollo, c.offerta_id, c.creata_il, o.protocollo AS offerta_protocollo, o.servizio, o.stato,
                 COALESCE(a_commessa.ragione_sociale, a_offerta.ragione_sociale) AS azienda_nome
          FROM commesse c
          LEFT JOIN offerte o ON o.id = c.offerta_id
          LEFT JOIN aziende a_offerta ON a_offerta.id = o.azienda_id
-         LEFT JOIN aziende a_commessa ON a_commessa.id = c.azienda_cliente_id';
-    $parametriCommesse = [];
-
-    $sqlCommesse .= ' WHERE c.consulente_utente_id = :utente_id
-        OR (c.consulente_utente_id IS NULL AND o.consulente_incaricato = :consulente_nome)';
-    $parametriCommesse[':utente_id'] = $utenteId;
-    $parametriCommesse[':consulente_nome'] = $nomeCompleto;
-
-    $sqlCommesse .= ' ORDER BY c.creata_il DESC';
+         LEFT JOIN aziende a_commessa ON a_commessa.id = c.azienda_cliente_id
+         WHERE ' . ASSIGNED_USER_SQL . ' = :utente_id
+         ORDER BY c.creata_il DESC';
     $stmtCommesse = $pdo->prepare($sqlCommesse);
-    $stmtCommesse->execute($parametriCommesse);
+    $stmtCommesse->execute([':utente_id' => $utenteId]);
     $commesseVisibili = $stmtCommesse->fetchAll();
 }
 
 $commesseDaAssegnare = [];
-if ($isAdminOrArea && (bool) $pdo->query("SHOW TABLES LIKE 'commesse'")->fetchColumn()) {
+if ($isAdminOrArea && $hasJobs) {
     $stmtDaAssegnare = $pdo->prepare(
         "SELECT c.id, c.protocollo, o.protocollo AS offerta_protocollo, o.consulente_incaricato,
                 o.servizio, o.note,
@@ -156,8 +53,7 @@ if ($isAdminOrArea && (bool) $pdo->query("SHOW TABLES LIKE 'commesse'")->fetchCo
              SELECT offerta_id, SUM(costo_totale) AS subtotale
              FROM offerta_momenti_lavorazione GROUP BY offerta_id
          ) importi ON importi.offerta_id = o.id
-         WHERE o.stato = 'Aggiudicata'
-           AND (o.consulente_incaricato IS NULL OR TRIM(o.consulente_incaricato) = '')
+         WHERE " . ASSIGNABLE_SQL . "
          ORDER BY c.creata_il DESC"
     );
     $stmtDaAssegnare->execute();
@@ -274,7 +170,7 @@ renderHeader('Simplex - Bacheca');
                 </div>
             <?php endif; ?>
 
-            <?php if ($isConsulente && !$isAdminOrArea): ?>
+            <?php if ($isConsulente): ?>
                 <div class="card mb-4">
                     <div class="card-header">Commesse assegnate al tuo account (Consulente)</div>
                     <div class="table-responsive">
@@ -317,35 +213,7 @@ renderHeader('Simplex - Bacheca');
 </div>
 
 <?php if ($isAdminOrArea): ?>
-<div class="modal fade" id="modalAssegnaConsulente" tabindex="-1" aria-labelledby="modalAssegnaConsulenteLabel" aria-hidden="true">
-    <div class="modal-dialog">
-        <div class="modal-content">
-            <form method="post">
-                <div class="modal-header">
-                    <h5 class="modal-title" id="modalAssegnaConsulenteLabel">Assegna consulente alla commessa</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Chiudi"></button>
-                </div>
-                <div class="modal-body">
-                    <p>Commessa: <strong id="protocolloCommessaModal"></strong></p>
-                    <input type="hidden" name="azione" value="assegna_consulente">
-                    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token_bacheca']) ?>">
-                    <input type="hidden" name="commessa_id" id="commessaIdModal">
-                    <label class="form-label" for="consulenteIncaricatoModal">Consulente incaricato</label>
-                    <select class="form-select" name="consulente_utente_id" id="consulenteIncaricatoModal" required>
-                        <option value="">-- Seleziona --</option>
-                        <?php foreach ($consulentiDisponibili as $consulenteId => $consulente): ?>
-                            <option value="<?= (int)$consulenteId ?>"><?= htmlspecialchars($consulente) ?></option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Annulla</button>
-                    <button type="submit" class="btn btn-primary">Salva assegnazione</button>
-                </div>
-            </form>
-        </div>
-    </div>
-</div>
+<?php require __DIR__ . '/includes/assegnazione_modal.php'; ?>
 <div class="modal fade" id="modalNoteOfferta" tabindex="-1" aria-labelledby="modalNoteOffertaLabel" aria-hidden="true">
     <div class="modal-dialog"><div class="modal-content">
         <div class="modal-header">
@@ -356,13 +224,6 @@ renderHeader('Simplex - Bacheca');
     </div></div>
 </div>
 <script>
-document.getElementById('modalAssegnaConsulente').addEventListener('show.bs.modal', (event) => {
-    const button = event.relatedTarget;
-    if (!button) return;
-    document.getElementById('commessaIdModal').value = button.dataset.commessaId;
-    document.getElementById('protocolloCommessaModal').textContent = button.dataset.commessaProtocollo;
-    document.getElementById('consulenteIncaricatoModal').value = '';
-});
 document.getElementById('modalNoteOfferta').addEventListener('show.bs.modal', (event) => {
     document.getElementById('testoNoteOfferta').textContent = event.relatedTarget?.dataset.note || '';
 });

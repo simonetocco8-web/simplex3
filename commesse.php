@@ -2,7 +2,7 @@
 require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/auth.php';
-require_once __DIR__ . '/includes/consuntivo.php';
+require_once __DIR__ . '/includes/offerte_schema.php';
 require_once __DIR__ . '/includes/proforma.php';
 
 if (!isLoggedIn()) {
@@ -10,23 +10,7 @@ if (!isLoggedIn()) {
     exit;
 }
 
-$pdo->exec("CREATE TABLE IF NOT EXISTS commesse (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    offerta_id INT UNSIGNED NOT NULL UNIQUE,
-    protocollo_numero INT UNSIGNED NOT NULL,
-    anno_riferimento YEAR NOT NULL,
-    protocollo VARCHAR(20) NOT NULL UNIQUE,
-    consulente_codice VARCHAR(2) NOT NULL,
-    consulente_nome VARCHAR(100) NOT NULL,
-    data_rali DATE NULL,
-    dtg_utente_id INT UNSIGNED NULL,
-    budget DECIMAL(12,2) NULL,
-    ente_certificazione_id INT UNSIGNED NULL,
-    importo_ente_certificazione DECIMAL(12,2) NULL,
-    azienda_cliente_id INT UNSIGNED NULL,
-    creata_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_commesse_num_anno (protocollo_numero, anno_riferimento)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+ensureOfferJobSchema($pdo);
 
 $pdo->exec("CREATE TABLE IF NOT EXISTS commesse_file (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -37,39 +21,6 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS commesse_file (
     dimensione_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
     caricato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_commessa_file_commessa FOREIGN KEY (commessa_id) REFERENCES commesse(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-$pdo->exec("CREATE TABLE IF NOT EXISTS commessa_momenti_lavorazione (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    commessa_id INT UNSIGNED NOT NULL,
-    data_momento DATE NOT NULL,
-    tipologia VARCHAR(120) NOT NULL,
-    valore_giornaliero_uomo DECIMAL(12,2) NOT NULL,
-    costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0,
-    ore DECIMAL(8,2) NOT NULL DEFAULT 0,
-    giorni DECIMAL(8,2) NOT NULL DEFAULT 0,
-    numero_incontri INT UNSIGNED NOT NULL DEFAULT 0,
-    ore_studio VARCHAR(5) NULL,
-    data_prevista DATE NULL,
-    completato TINYINT(1) NOT NULL DEFAULT 0,
-    completato_il DATETIME NULL,
-    creato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_momento_commessa FOREIGN KEY (commessa_id) REFERENCES commesse(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-$pdo->exec("CREATE TABLE IF NOT EXISTS offerta_momenti_lavorazione (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    offerta_id INT UNSIGNED NOT NULL,
-    data_momento DATE NOT NULL,
-    tipologia VARCHAR(120) NOT NULL,
-    valore_giornaliero_uomo DECIMAL(12,2) NOT NULL,
-    costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0,
-    ore DECIMAL(8,2) NOT NULL DEFAULT 0,
-    giorni DECIMAL(8,2) NOT NULL DEFAULT 0,
-    numero_incontri INT UNSIGNED NOT NULL DEFAULT 0,
-    ore_studio VARCHAR(5) NULL,
-    data_prevista DATE NULL,
-    creato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
 $pdo->exec("CREATE TABLE IF NOT EXISTS fatture (
@@ -111,14 +62,6 @@ foreach ($migrations as $column => $sqlAlter) {
         $pdo->exec($sqlAlter);
     }
 }
-if (!(bool)$pdo->query("SHOW COLUMNS FROM commessa_momenti_lavorazione LIKE 'costo_totale'")->fetch()) {
-    $pdo->exec("ALTER TABLE commessa_momenti_lavorazione ADD COLUMN costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER valore_giornaliero_uomo");
-}
-if (!(bool)$pdo->query("SHOW COLUMNS FROM offerta_momenti_lavorazione LIKE 'costo_totale'")->fetch()) {
-    $pdo->exec("ALTER TABLE offerta_momenti_lavorazione ADD COLUMN costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER valore_giornaliero_uomo");
-}
-
-ensureConsuntivoSchema($pdo);
 ensureProformaSchema($pdo);
 if (empty($_SESSION['csrf_consuntivo'])) {
     $_SESSION['csrf_consuntivo'] = bin2hex(random_bytes(32));
@@ -126,22 +69,21 @@ if (empty($_SESSION['csrf_consuntivo'])) {
 $consuntivi = [];
 $consuntiviInput = [];
 
-$errors = [];
-$success = null;
+$utenteLoggato = currentUser();
+$ruoli = assignmentRoles($pdo, (int)$utenteLoggato['id']);
+$isAdminOrArea = canAssignConsultant($ruoli);
 $editId = isset($_GET['edit']) ? (int) $_GET['edit'] : 0;
+[$success, $assignmentError] = handleAssignment($pdo, $isAdminOrArea, $editId);
+$errors = $assignmentError ? [$assignmentError] : [];
 $commessaInModifica = null;
 $filesCommessa = [];
 $momentiCommessa = [];
+$momentiStorici = [];
 $totaleMomentiEuro = 0.0;
 $fatturePerMomento = [];
 
 if ($editId > 0) {
-    $stmtEdit = $pdo->prepare(
-        'SELECT c.*, o.servizio AS offerta_servizio
-         FROM commesse c
-         LEFT JOIN offerte o ON o.id = c.offerta_id
-         WHERE c.id = :id'
-    );
+    $stmtEdit = $pdo->prepare('SELECT id FROM commesse WHERE id = :id');
     $stmtEdit->execute([':id' => $editId]);
     $commessaInModifica = $stmtEdit->fetch();
 
@@ -165,12 +107,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Commessa o momenti a consuntivo non validi.';
             $consuntiviInput = [];
         } else {
-            $stmtOwned = $pdo->prepare('SELECT id FROM commessa_momenti_lavorazione WHERE commessa_id = :id');
-            $stmtOwned->execute([':id' => $id]);
-            $ownedIds = array_map('intval', $stmtOwned->fetchAll(PDO::FETCH_COLUMN));
             $validated = [];
             foreach ($consuntiviInput as $momentoId => $input) {
-                if (!ctype_digit((string)$momentoId) || !in_array((int)$momentoId, $ownedIds, true) || !is_array($input)) {
+                if (!ctype_digit((string)$momentoId) || !is_array($input)) {
                     $errors[] = 'Il momento a consuntivo non appartiene a questa commessa.';
                     continue;
                 }
@@ -185,6 +124,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $updates = implode(', ', array_map(fn($field) => "$field = VALUES($field)", $fields));
                 $pdo->beginTransaction();
                 try {
+                    // Un salvataggio concorrente dell'offerta potrebbe aver archiviato la riga.
+                    $stmtOwned = $pdo->prepare('SELECT id FROM commessa_momenti_lavorazione
+                        WHERE commessa_id = :id AND attivo = 1 FOR UPDATE');
+                    $stmtOwned->execute(['id' => $id]);
+                    if (array_diff(array_keys($validated), $stmtOwned->fetchAll(PDO::FETCH_COLUMN))) {
+                        throw new RuntimeException('Il momento a consuntivo non appartiene a questa commessa o non è più attivo.');
+                    }
                     $stmtSave = $pdo->prepare("INSERT INTO commessa_momenti_consuntivo (momento_id, $columns)
                         VALUES (:momento_id, $placeholders) ON DUPLICATE KEY UPDATE $updates");
                     foreach ($validated as $momentoId => $values) {
@@ -196,6 +142,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } catch (PDOException $e) {
                     if ($pdo->inTransaction()) $pdo->rollBack();
                     $errors[] = 'Impossibile salvare i momenti a consuntivo.';
+                } catch (RuntimeException $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    $errors[] = $e->getMessage();
                 }
             }
         }
@@ -265,49 +214,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 if ($editId > 0) {
     $stmtEdit = $pdo->prepare(
-        'SELECT c.*, o.servizio AS offerta_servizio
+        "SELECT c.*, o.servizio AS offerta_servizio, o.stato AS offerta_stato,
+                COALESCE(NULLIF(TRIM(CONCAT(u.nome, ' ', u.cognome)), ''), " . ASSIGNMENT_NAME_SQL . ") AS incaricato,
+                " . ASSIGNED_USER_SQL . " AS assegnato_a, " . ASSIGNABLE_SQL . " AS assegnabile
          FROM commesse c
          LEFT JOIN offerte o ON o.id = c.offerta_id
-         WHERE c.id = :id'
+         LEFT JOIN utenti u ON u.id = c.consulente_utente_id
+         WHERE c.id = :id"
     );
     $stmtEdit->execute([':id' => $editId]);
     $commessaInModifica = $stmtEdit->fetch();
 
     if ($commessaInModifica) {
-        $pdo->prepare(
-            'INSERT INTO commessa_momenti_lavorazione (commessa_id, data_momento, tipologia, valore_giornaliero_uomo, costo_totale, ore, giorni, numero_incontri, ore_studio, data_prevista)
-             SELECT ?, om.data_momento, om.tipologia, om.valore_giornaliero_uomo, om.costo_totale, om.ore, om.giorni, om.numero_incontri, om.ore_studio, om.data_prevista
-             FROM offerta_momenti_lavorazione om
-             WHERE om.offerta_id = ?
-               AND NOT EXISTS (
-                   SELECT 1 FROM commessa_momenti_lavorazione cm
-                   WHERE cm.commessa_id = ?
-                     AND cm.data_momento = om.data_momento
-                     AND cm.tipologia = om.tipologia
-                     AND cm.valore_giornaliero_uomo = om.valore_giornaliero_uomo
-                     AND cm.costo_totale = om.costo_totale
-                     AND cm.ore = om.ore
-                     AND cm.giorni = om.giorni
-               )'
-        )->execute([
-            $editId,
-            (int) ($commessaInModifica['offerta_id'] ?? 0),
-            $editId,
-        ]);
-
         $stmtFiles = $pdo->prepare('SELECT * FROM commesse_file WHERE commessa_id = :commessa_id ORDER BY caricato_il DESC');
         $stmtFiles->execute([':commessa_id' => $editId]);
         $filesCommessa = $stmtFiles->fetchAll();
 
         $stmtMomenti = $pdo->prepare('SELECT * FROM commessa_momenti_lavorazione WHERE commessa_id = :commessa_id ORDER BY data_momento DESC, id DESC');
         $stmtMomenti->execute([':commessa_id' => $editId]);
-        $momentiCommessa = $stmtMomenti->fetchAll();
+        foreach ($stmtMomenti as $momento) {
+            if ($momento['attivo']) {
+                $momentiCommessa[] = $momento;
+            } else {
+                $momentiStorici[] = $momento;
+            }
+        }
 
-        // Seed each actual row once; subsequent visits preserve the recorded actual values.
-        $fields = implode(', ', consuntivoFields());
-        $pdo->prepare("INSERT INTO commessa_momenti_consuntivo (momento_id, $fields)
-            SELECT id, $fields FROM commessa_momenti_lavorazione WHERE commessa_id = :id
-            ON DUPLICATE KEY UPDATE momento_id = VALUES(momento_id)")->execute([':id' => $editId]);
         $stmtConsuntivi = $pdo->prepare('SELECT a.* FROM commessa_momenti_consuntivo a
             JOIN commessa_momenti_lavorazione m ON m.id = a.momento_id WHERE m.commessa_id = :id');
         $stmtConsuntivi->execute([':id' => $editId]);
@@ -333,82 +265,97 @@ if ($editId > 0) {
 }
 
 $proformaCommessa = null;
+$momentiInProforma = [];
 if ($commessaInModifica) {
-    $stmtProforma = $pdo->prepare('SELECT id,numero FROM proforme WHERE commessa_id=:id');
+    $stmtProforma = $pdo->prepare('SELECT id,numero,righe_json FROM proforme WHERE commessa_id=:id');
     $stmtProforma->execute(['id' => $editId]);
     $proformaCommessa = $stmtProforma->fetch();
+    if ($proformaCommessa) {
+        $righeEmesse = json_decode($proformaCommessa['righe_json'], true);
+        if (is_array($righeEmesse)) $momentiInProforma = array_column($righeEmesse, null, 'id');
+    }
 }
 
-$utenteLoggato = currentUser();
+$puoAssegnare = $isAdminOrArea && !empty($commessaInModifica['assegnabile']);
+$mostraNoteAssegnazione = $isAdminOrArea || (
+    in_array('Consulente', $ruoli, true)
+    && (int)($commessaInModifica['assegnato_a'] ?? 0) === (int)$utenteLoggato['id']
+);
 
 $stmtAnni = $pdo->query('SELECT DISTINCT anno_riferimento FROM commesse ORDER BY anno_riferimento DESC');
 $anniCommesse = $stmtAnni->fetchAll(PDO::FETCH_COLUMN);
 
-$stmtServizi = $pdo->query(
-    'SELECT DISTINCT o.servizio
-     FROM commesse c
-     LEFT JOIN offerte o ON o.id = c.offerta_id
-     WHERE o.servizio IS NOT NULL AND o.servizio <> ""
-     ORDER BY o.servizio'
-);
-$serviziOfferta = $stmtServizi->fetchAll(PDO::FETCH_COLUMN);
+// Al primo accesso, le tabelle offerte e aziende potrebbero non esistere ancora.
+$serviziOfferta = [];
+$aziendeFiltro = [];
+$commesse = [];
+if (!$commessaInModifica && $anniCommesse) {
+    $stmtServizi = $pdo->query(
+        'SELECT DISTINCT o.servizio
+         FROM commesse c
+         LEFT JOIN offerte o ON o.id = c.offerta_id
+         WHERE o.servizio IS NOT NULL AND o.servizio <> ""
+         ORDER BY o.servizio'
+    );
+    $serviziOfferta = $stmtServizi->fetchAll(PDO::FETCH_COLUMN);
 
-$stmtAziende = $pdo->query(
-    'SELECT DISTINCT COALESCE(a_commessa.id, a_offerta.id) AS azienda_id,
-            COALESCE(a_commessa.ragione_sociale, a_offerta.ragione_sociale) AS ragione_sociale
-     FROM commesse c
-     LEFT JOIN offerte o ON o.id = c.offerta_id
-     LEFT JOIN aziende a_commessa ON a_commessa.id = c.azienda_cliente_id
-     LEFT JOIN aziende a_offerta ON a_offerta.id = o.azienda_id
-     HAVING azienda_id IS NOT NULL
-     ORDER BY ragione_sociale'
-);
-$aziendeFiltro = $stmtAziende->fetchAll();
+    $stmtAziende = $pdo->query(
+        'SELECT DISTINCT COALESCE(a_commessa.id, a_offerta.id) AS azienda_id,
+                COALESCE(a_commessa.ragione_sociale, a_offerta.ragione_sociale) AS ragione_sociale
+         FROM commesse c
+         LEFT JOIN offerte o ON o.id = c.offerta_id
+         LEFT JOIN aziende a_commessa ON a_commessa.id = c.azienda_cliente_id
+         LEFT JOIN aziende a_offerta ON a_offerta.id = o.azienda_id
+         HAVING azienda_id IS NOT NULL
+         ORDER BY ragione_sociale'
+    );
+    $aziendeFiltro = $stmtAziende->fetchAll();
 
-$filters = ['anno_riferimento', 'offerta_servizio', 'azienda_id', 'stato'];
-$where = [];
-$params = [];
-foreach ($filters as $field) {
-    $key = 'f_' . $field;
-    $value = trim((string) ($_GET[$key] ?? ''));
-    if ($value === '') {
-        continue;
+    $filters = ['anno_riferimento', 'offerta_servizio', 'azienda_id', 'stato'];
+    $where = [];
+    $params = [];
+    foreach ($filters as $field) {
+        $key = 'f_' . $field;
+        $value = trim((string) ($_GET[$key] ?? ''));
+        if ($value === '') {
+            continue;
+        }
+
+        if ($field === 'stato') {
+            if ($value === 'Aperta') $where[] = "c.stato <> 'Completato'";
+            elseif ($value === 'Chiusa') $where[] = "c.stato = 'Completato'";
+        } elseif ($field === 'anno_riferimento') {
+            $where[] = "c.anno_riferimento = :$key";
+            $params[":$key"] = (int) $value;
+        } elseif ($field === 'offerta_servizio') {
+            $where[] = "o.servizio = :$key";
+            $params[":$key"] = $value;
+        } elseif ($field === 'azienda_id') {
+            $where[] = "COALESCE(a.id, a_offerta.id) = :$key";
+            $params[":$key"] = (int) $value;
+        } else {
+            $where[] = "c.$field LIKE :$key";
+            $params[":$key"] = '%' . $value . '%';
+        }
     }
 
-    if ($field === 'stato') {
-        if ($value === 'Aperta') $where[] = "c.stato <> 'Completato'";
-        elseif ($value === 'Chiusa') $where[] = "c.stato = 'Completato'";
-    } elseif ($field === 'anno_riferimento') {
-        $where[] = "c.anno_riferimento = :$key";
-        $params[":$key"] = (int) $value;
-    } elseif ($field === 'offerta_servizio') {
-        $where[] = "o.servizio = :$key";
-        $params[":$key"] = $value;
-    } elseif ($field === 'azienda_id') {
-        $where[] = "COALESCE(a.id, a_offerta.id) = :$key";
-        $params[":$key"] = (int) $value;
-    } else {
-        $where[] = "c.$field LIKE :$key";
-        $params[":$key"] = '%' . $value . '%';
+    $sql = 'SELECT c.*, o.protocollo AS offerta_protocollo, o.servizio AS offerta_servizio, o.dettaglio_servizio AS offerta_dettaglio_servizio, o.stato AS offerta_stato,
+                   CONCAT(u.nome, " ", u.cognome) AS dtg_nome,
+                   COALESCE(a.ragione_sociale, a_offerta.ragione_sociale) AS azienda_cliente_nome
+            FROM commesse c
+            LEFT JOIN offerte o ON o.id = c.offerta_id
+            LEFT JOIN utenti u ON u.id = c.dtg_utente_id
+            LEFT JOIN aziende a ON a.id = c.azienda_cliente_id
+            LEFT JOIN aziende a_offerta ON a_offerta.id = o.azienda_id';
+    if ($where) {
+        $sql .= ' WHERE ' . implode(' AND ', $where);
     }
-}
+    $sql .= ' ORDER BY c.id DESC';
 
-$sql = 'SELECT c.*, o.protocollo AS offerta_protocollo, o.servizio AS offerta_servizio, o.dettaglio_servizio AS offerta_dettaglio_servizio, o.stato AS offerta_stato,
-               CONCAT(u.nome, " ", u.cognome) AS dtg_nome,
-               COALESCE(a.ragione_sociale, a_offerta.ragione_sociale) AS azienda_cliente_nome
-        FROM commesse c
-        LEFT JOIN offerte o ON o.id = c.offerta_id
-        LEFT JOIN utenti u ON u.id = c.dtg_utente_id
-        LEFT JOIN aziende a ON a.id = c.azienda_cliente_id
-        LEFT JOIN aziende a_offerta ON a_offerta.id = o.azienda_id';
-if ($where) {
-    $sql .= ' WHERE ' . implode(' AND ', $where);
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    $commesse = $stmt->fetchAll();
 }
-$sql .= ' ORDER BY c.id DESC';
-
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$commesse = $stmt->fetchAll();
 
 $titoloCommessa = $commessaInModifica ? 'Commessa n° prot ' . $commessaInModifica['protocollo'] : 'Commesse';
 renderHeader('Simplex - ' . $titoloCommessa);
@@ -466,8 +413,28 @@ renderHeader('Simplex - ' . $titoloCommessa);
             <?php foreach ($errors as $error): ?><div class="alert alert-danger"><?= htmlspecialchars($error) ?></div><?php endforeach; ?>
 
             <?php if ($commessaInModifica): ?>
-                <div class="card mb-4"><div class="card-body d-flex gap-3 align-items-center">
+                <div class="card mb-4"><div class="card-body d-flex flex-wrap gap-3 align-items-center">
                     <strong>Stato commessa: <?= htmlspecialchars($commessaInModifica['stato']) ?></strong>
+                    <div class="flex-grow-1 text-break">
+                        <strong>Consulente incaricato:</strong>
+                        <?php if ($commessaInModifica['incaricato'] !== null || $commessaInModifica['consulente_utente_id'] !== null): ?>
+                            <?= htmlspecialchars($commessaInModifica['incaricato'] ?? ('Utente #' . $commessaInModifica['consulente_utente_id'])) ?>
+                            <?php if ($mostraNoteAssegnazione && trim((string)$commessaInModifica['note_assegnazione']) !== ''): ?>
+                                <div class="small text-muted mt-2">Note di assegnazione</div>
+                                <div style="white-space: pre-wrap"><?= htmlspecialchars($commessaInModifica['note_assegnazione']) ?></div>
+                            <?php endif; ?>
+                        <?php else: ?>
+                            Non assegnato
+                            <?php if ($puoAssegnare): ?>
+                                <button type="button" class="btn btn-sm btn-outline-primary ms-2"
+                                        data-bs-toggle="modal" data-bs-target="#modalAssegnaConsulente"
+                                        data-commessa-id="<?= $editId ?>"
+                                        data-commessa-protocollo="<?= htmlspecialchars($commessaInModifica['protocollo'], ENT_QUOTES) ?>">Assegna consulente</button>
+                            <?php elseif ($commessaInModifica['offerta_stato'] !== 'Aggiudicata'): ?>
+                                <div class="small text-muted">Assegnazione disponibile solo per offerte aggiudicate.</div>
+                            <?php endif; ?>
+                        <?php endif; ?>
+                    </div>
                     <?php if ($proformaCommessa): ?>
                         <a class="btn btn-outline-primary" href="proforme.php?view=<?= (int)$proformaCommessa['id'] ?>">Pro-Forma <?= htmlspecialchars($proformaCommessa['numero']) ?></a>
                     <?php else: ?>
@@ -508,6 +475,8 @@ renderHeader('Simplex - ' . $titoloCommessa);
                                         <td>
                                             <?php if ((int)($momento['completato'] ?? 0) === 1): ?>
                                                 <span class="badge text-bg-success">Sì</span>
+                                            <?php elseif ($proformaCommessa): ?>
+                                                <span class="text-muted">Commessa completata</span>
                                             <?php else: ?>
                                                 <form method="post" class="d-inline">
                                                     <input type="hidden" name="azione" value="complete_momento">
@@ -522,11 +491,11 @@ renderHeader('Simplex - ' . $titoloCommessa);
                                             <?php $fatturaMomento = $fatturePerMomento[(int) $momento['id']] ?? null; ?>
                                             <?php if ($fatturaMomento): ?>
                                                 <a class="btn btn-sm btn-outline-success" title="Visualizza fattura" href="fatture.php?view=<?= (int) $fatturaMomento['id'] ?>">📄</a>
-                                            <?php else: ?>
-                                                <?php if ($proformaCommessa): ?>
-                                                    <a href="proforme.php?view=<?= (int)$proformaCommessa['id'] ?>">Pro-Forma</a>
-                                                <?php else: ?>- commessa da completare<?php endif; ?>
-                                            <?php endif; ?>
+                                            <?php elseif (isset($momentiInProforma[$momento['id']])): ?>
+                                                <a href="proforme.php?view=<?= (int)$proformaCommessa['id'] ?>">Pro-Forma</a>
+                                            <?php elseif ($proformaCommessa): ?>
+                                                Non incluso nella Pro-Forma emessa
+                                            <?php else: ?>- commessa da completare<?php endif; ?>
                                         </td>
                                     </tr>
                                 <?php endforeach; ?>
@@ -644,4 +613,10 @@ renderHeader('Simplex - ' . $titoloCommessa);
     </div>
 </div>
 
-<?php renderFooter(); ?>
+<?php
+if ($puoAssegnare) {
+    $consulentiDisponibili = availableConsultants($pdo);
+    require __DIR__ . '/includes/assegnazione_modal.php';
+}
+renderFooter();
+?>

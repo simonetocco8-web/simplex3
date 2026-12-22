@@ -46,3 +46,14 @@ body {
     background-color: #0d6efd;
     font-weight: 600;
 }
+
+.tipo-azienda {
+    cursor: pointer;
+    border: 1px solid var(--bs-border-color);
+}
+
+.tipo-azienda:has(input:checked) {
+    background: var(--bs-primary-bg-subtle);
+    border-color: var(--bs-primary);
+    color: var(--bs-primary-text-emphasis);
+}

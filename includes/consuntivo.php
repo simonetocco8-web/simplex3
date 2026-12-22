@@ -25,6 +25,18 @@ function consuntivoFields(): array
         'ore', 'giorni', 'numero_incontri', 'ore_studio', 'data_prevista'];
 }
 
+// Nella transazione di sincronizzazione, senza riscrivere i consuntivi esistenti.
+function seedConsuntivi(PDO $pdo, int $commessaId): void
+{
+    $fields = implode(', ', consuntivoFields());
+    $sources = 'm.' . implode(', m.', consuntivoFields());
+    $stmt = $pdo->prepare("INSERT INTO commessa_momenti_consuntivo (momento_id, $fields)
+        SELECT m.id, $sources FROM commessa_momenti_lavorazione m
+        LEFT JOIN commessa_momenti_consuntivo a ON a.momento_id = m.id
+        WHERE m.commessa_id = :id AND m.attivo = 1 AND a.momento_id IS NULL");
+    $stmt->execute(['id' => $commessaId]);
+}
+
 function consuntivoDate(string $value): bool
 {
     $date = DateTimeImmutable::createFromFormat('!Y-m-d', $value);

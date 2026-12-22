@@ -46,3 +46,10 @@ function companyRcoUsers(PDO $pdo): array
                AND ur.ruolo IN ('Amministratore', 'Responsabile di Area', 'Consulente'))
         ORDER BY u.nome, u.cognome")->fetchAll();
 }
+
+function ensureCompanyFileLabel(PDO $pdo): void
+{
+    if (!$pdo->query("SHOW COLUMNS FROM aziende_file LIKE 'etichetta'")->fetch()) {
+        $pdo->exec('ALTER TABLE aziende_file ADD COLUMN etichetta VARCHAR(32) NULL AFTER mime_type');
+    }
+}
