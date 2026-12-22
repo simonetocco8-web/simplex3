@@ -29,7 +29,8 @@ $actualTotal = 0;
                     <tbody>
                     <?php foreach ($momentiCommessa as $planned):
                         $momentId = (int)$planned['id'];
-                        $actual = $consuntivi[$momentId];
+                        // Le vecchie commesse senza consuntivo ereditano i valori solo a video.
+                        $actual = $consuntivi[$momentId] ?? $planned;
                         if (isset($consuntiviInput[$momentId]) && is_array($consuntiviInput[$momentId])) {
                             foreach (consuntivoFields() as $field) {
                                 if (isset($consuntiviInput[$momentId][$field]) && is_scalar($consuntiviInput[$momentId][$field])) {
@@ -86,6 +87,57 @@ $actualTotal = 0;
         <?php endif; ?>
     </div>
 </section>
+<?php if ($momentiStorici): ?>
+<details class="card mb-4" id="momenti-storici">
+    <summary class="card-header">Storico momenti rimossi (<?= count($momentiStorici) ?>)</summary>
+    <div class="card-body">
+        <p class="text-muted">Questi momenti sono consultabili in sola lettura e sono esclusi dai totali e dai nuovi documenti.</p>
+        <div class="table-responsive">
+            <table class="table table-sm table-bordered align-middle mb-0">
+                <thead><tr>
+                    <th>Momento</th><th>Valori</th><th>Data</th><th>Tipologia</th>
+                    <?php foreach ($numericFields as $label): ?><th><?= htmlspecialchars($label) ?></th><?php endforeach; ?>
+                    <th>Ore di studio</th><th>Data prevista</th>
+                </tr></thead>
+                <?php foreach ($momentiStorici as $planned):
+                    $momentId = (int)$planned['id'];
+                    $rows = ['Preventivo' => $planned];
+                    if (isset($consuntivi[$momentId])) $rows['Consuntivo'] = $consuntivi[$momentId];
+                    $invoice = $fatturePerMomento[$momentId] ?? null;
+                ?>
+                <tbody data-storico-id="<?= $momentId ?>">
+                <?php foreach ($rows as $label => $row): ?>
+                    <tr>
+                        <?php if ($label === 'Preventivo'): ?>
+                            <th scope="rowgroup" rowspan="<?= count($rows) ?>">
+                                #<?= $momentId ?>
+                                <?php if ($planned['completato']): ?>
+                                    <div class="small">Completato <?= htmlspecialchars(formatDateIt($planned['completato_il'])) ?></div>
+                                <?php endif; ?>
+                                <?php if ($invoice): ?>
+                                    <a href="fatture.php?view=<?= (int)$invoice['id'] ?>">Fattura <?= htmlspecialchars($invoice['numero']) ?></a>
+                                <?php elseif (isset($momentiInProforma[$momentId])): ?>
+                                    <a href="proforme.php?view=<?= (int)$proformaCommessa['id'] ?>">Pro-Forma <?= htmlspecialchars($proformaCommessa['numero']) ?></a>
+                                <?php endif; ?>
+                            </th>
+                        <?php endif; ?>
+                        <th scope="row"><?= $label ?></th>
+                        <td><?= htmlspecialchars(formatDateIt($row['data_momento'])) ?></td>
+                        <td><?= htmlspecialchars($row['tipologia']) ?></td>
+                        <?php foreach ($numericFields as $field => $caption): ?>
+                            <td><?= htmlspecialchars((string)$row[$field]) ?></td>
+                        <?php endforeach; ?>
+                        <td><?= htmlspecialchars($row['ore_studio'] ?? '-') ?></td>
+                        <td><?= htmlspecialchars(formatDateIt($row['data_prevista'])) ?></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+                <?php endforeach; ?>
+            </table>
+        </div>
+    </div>
+</details>
+<?php endif; ?>
 <script>
 (() => {
     const form = document.getElementById('form-consuntivi');

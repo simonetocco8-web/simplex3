@@ -5,6 +5,7 @@ require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/company.php';
 
 $TIPOLOGIE_AZIENDA = ['Promotore', 'Fornitore', 'Partner', 'Cliente'];
+$ETICHETTE_FILE = ['Amministrazione', 'Commerciale', 'Produzione'];
 $TIPI_SEDE = ['Legale', 'Amministrativa', 'Operativa'];
 $ORGANICO_OPTIONS = AZIENDA_ORGANICO_OPTIONS;
 $FATTURATO_OPTIONS = AZIENDA_FATTURATO_OPTIONS;
@@ -133,11 +134,14 @@ $pdo->exec(
         nome_originale VARCHAR(255) NOT NULL,
         nome_salvato VARCHAR(255) NOT NULL,
         mime_type VARCHAR(100) NULL,
+        etichetta VARCHAR(32) NULL,
         dimensione_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
         caricato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         CONSTRAINT fk_aziende_file_azienda FOREIGN KEY (azienda_id) REFERENCES aziende(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 );
+
+ensureCompanyFileLabel($pdo);
 
 if (!in_array('promotore_utente_id', $columnsAziende, true)) {
     $pdo->exec("ALTER TABLE aziende
@@ -156,6 +160,10 @@ $utentiPromotori = $pdo->query("SELECT u.id, u.nome, u.cognome FROM utenti u
 $action = $_GET['action'] ?? 'list';
 $viewId = isset($_GET['view']) ? (int) $_GET['view'] : 0;
 $editId = isset($_GET['edit']) ? (int) $_GET['edit'] : 0;
+$filtroEtichetta = $_GET['etichetta_file'] ?? '';
+if (!in_array($filtroEtichetta, [...$ETICHETTE_FILE, 'senza'], true)) {
+    $filtroEtichetta = '';
+}
 
 $aziendaInModifica = null;
 $aziendaInVisualizzazione = null;
@@ -170,9 +178,6 @@ if ($viewId > 0) {
     $stmt->execute([':id' => $viewId]);
     $aziendaInVisualizzazione = $stmt->fetch();
     if ($aziendaInVisualizzazione) {
-        $stmtFiles = $pdo->prepare('SELECT * FROM aziende_file WHERE azienda_id = :azienda_id ORDER BY caricato_il DESC');
-        $stmtFiles->execute([':azienda_id' => $viewId]);
-        $filesAzienda = $stmtFiles->fetchAll();
         $stmtSedi = $pdo->prepare('SELECT * FROM aziende_sedi WHERE azienda_id = :azienda_id ORDER BY FIELD(tipo_sede, "Legale", "Amministrativa", "Operativa"), id');
         $stmtSedi->execute([':azienda_id' => $viewId]);
         $sediAzienda = $stmtSedi->fetchAll();
@@ -212,8 +217,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($azione === 'upload_file') {
         $idAzienda = (int) ($_POST['id'] ?? 0);
-        if ($idAzienda <= 0) {
+        $etichetta = $_POST['etichetta'] ?? '';
+        if (!$aziendaInVisualizzazione || $idAzienda !== $viewId) {
             $errors[] = 'Azienda non valida per upload file.';
+        } elseif ($etichetta !== '' && !in_array($etichetta, $ETICHETTE_FILE, true)) {
+            $errors[] = 'Etichetta non valida.';
         } elseif (!isset($_FILES['allegato']) || !is_array($_FILES['allegato'])) {
             $errors[] = 'Nessun file ricevuto.';
         } else {
@@ -235,30 +243,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $mime = function_exists('mime_content_type') ? mime_content_type($target) : null;
                         $size = filesize($target);
                         $stmtIns = $pdo->prepare(
-                            'INSERT INTO aziende_file (azienda_id, nome_originale, nome_salvato, mime_type, dimensione_bytes)
-                             VALUES (:azienda_id, :nome_originale, :nome_salvato, :mime_type, :dimensione_bytes)'
+                            'INSERT INTO aziende_file (azienda_id, nome_originale, nome_salvato, mime_type, etichetta, dimensione_bytes)
+                             VALUES (:azienda_id, :nome_originale, :nome_salvato, :mime_type, :etichetta, :dimensione_bytes)'
                         );
                         $stmtIns->execute([
                             ':azienda_id' => $idAzienda,
                             ':nome_originale' => $originalName,
                             ':nome_salvato' => $storedName,
                             ':mime_type' => $mime,
+                            ':etichetta' => $etichetta === '' ? null : $etichetta,
                             ':dimensione_bytes' => (int) $size,
                         ]);
                         $success = 'File caricato correttamente.';
-                        $viewId = $idAzienda;
-                        $stmt = $pdo->prepare('SELECT * FROM aziende WHERE id = :id');
-                        $stmt->execute([':id' => $viewId]);
-                        $aziendaInVisualizzazione = $stmt->fetch();
-                        $stmtFiles = $pdo->prepare('SELECT * FROM aziende_file WHERE azienda_id = :azienda_id ORDER BY caricato_il DESC');
-                        $stmtFiles->execute([':azienda_id' => $viewId]);
-                        $filesAzienda = $stmtFiles->fetchAll();
-                        $stmtSedi = $pdo->prepare('SELECT * FROM aziende_sedi WHERE azienda_id = :azienda_id ORDER BY FIELD(tipo_sede, "Legale", "Amministrativa", "Operativa"), id');
-                        $stmtSedi->execute([':azienda_id' => $viewId]);
-                        $sediAzienda = $stmtSedi->fetchAll();
-                        $stmtReferenti = $pdo->prepare('SELECT * FROM aziende_referenti WHERE azienda_id = :azienda_id ORDER BY id');
-                        $stmtReferenti->execute([':azienda_id' => $viewId]);
-                        $referentiAzienda = $stmtReferenti->fetchAll();
                     }
                 }
             }
@@ -365,8 +361,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'IBAN non valido.';
         }
 
-        if (!is_array($tipologiaAzienda) || count($tipologiaAzienda) === 0) {
+        if (!is_array($tipologiaAzienda) || !$tipologiaAzienda) {
             $errors[] = 'Seleziona almeno una Tipologia di Azienda.';
+        } else {
+            $scelte = array_filter($TIPOLOGIE_AZIENDA, fn($tipo) => in_array($tipo, $tipologiaAzienda, true));
+            if (count($scelte) !== count($tipologiaAzienda)) {
+                $errors[] = 'Le tipologie selezionate non sono valide.';
+            }
+            $tipologiaAzienda = $scelte;
         }
 
         if (!$sediInput) {
@@ -429,11 +431,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($urlSito !== '' && !filter_var($urlSito, FILTER_VALIDATE_URL)) {
             $errors[] = 'URL sito non valido.';
-        }
-
-        $tipologiaAzienda = array_values(array_intersect($TIPOLOGIE_AZIENDA, $tipologiaAzienda));
-        if (count($tipologiaAzienda) === 0) {
-            $errors[] = 'Le tipologie selezionate non sono valide.';
         }
 
         if (!$errors) {
@@ -558,6 +555,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
     }
+}
+
+if ($aziendaInVisualizzazione) {
+    $sqlFiles = 'SELECT * FROM aziende_file WHERE azienda_id = :azienda_id';
+    $paramsFiles = [':azienda_id' => $viewId];
+    if ($filtroEtichetta === 'senza') {
+        $sqlFiles .= ' AND etichetta IS NULL';
+    } elseif ($filtroEtichetta !== '') {
+        $sqlFiles .= ' AND etichetta = :etichetta';
+        $paramsFiles[':etichetta'] = $filtroEtichetta;
+    }
+    $stmtFiles = $pdo->prepare($sqlFiles . ' ORDER BY caricato_il DESC, id DESC');
+    $stmtFiles->execute($paramsFiles);
+    $filesAzienda = $stmtFiles->fetchAll();
 }
 
 $filters = [
@@ -726,15 +737,18 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                                 <label class="form-label">IBAN</label>
                                 <input class="form-control" name="iban" value="<?= htmlspecialchars($formData['iban'] ?? '') ?>">
                             </div>
-                            <div class="col-md-8">
-                                <label class="form-label" for="tipologia_azienda">Tipologia *</label>
-                                <select class="form-select" name="tipologia_azienda[]" id="tipologia_azienda" multiple required size="4">
+                            <fieldset class="col-md-8" id="tipologia_azienda" aria-describedby="tipologia-aiuto">
+                                <legend class="form-label fs-6 float-none">Tipologia *</legend>
+                                <div class="d-flex flex-wrap gap-2">
                                     <?php foreach ($TIPOLOGIE_AZIENDA as $tip): ?>
-                                        <option value="<?= htmlspecialchars($tip) ?>" <?= in_array($tip, $formTipologie, true) ? 'selected' : '' ?>><?= htmlspecialchars($tip) ?></option>
+                                        <label class="tipo-azienda d-flex align-items-center gap-2 px-3 py-2 rounded">
+                                            <input class="form-check-input m-0" type="checkbox" name="tipologia_azienda[]" value="<?= htmlspecialchars($tip) ?>" <?= in_array($tip, $formTipologie, true) ? 'checked' : '' ?>>
+                                            <?= htmlspecialchars($tip) ?>
+                                        </label>
                                     <?php endforeach; ?>
-                                </select>
-                                <div class="form-text">Puoi selezionare una o più tipologie.</div>
-                            </div>
+                                </div>
+                                <div class="form-text" id="tipologia-aiuto">Puoi scegliere più tipologie</div>
+                            </fieldset>
 
                             <div class="col-md-4"><label class="form-label">Codice fatturazione</label><input class="form-control" name="codice_fatturazione" value="<?= htmlspecialchars($formData['codice_fatturazione'] ?? '') ?>"></div>
                             <div class="col-md-4"><label class="form-label">Recapiti Telefonici</label><input class="form-control" name="telefono" value="<?= htmlspecialchars($formData['telefono'] ?? '') ?>"></div>
@@ -903,7 +917,7 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                             <div class="modal-body">
                                 <div class="row g-3" id="sede-modal-form">
                                     <div class="col-md-4">
-                                        <label class="form-label">Tipo sede *</label>
+                                        <label class="form-label" for="sede_tipo">Tipo sede *</label>
                                         <select class="form-select" id="sede_tipo">
                                             <option value="">-- Seleziona --</option>
                                             <?php foreach ($TIPI_SEDE as $tipoSede): ?>
@@ -911,12 +925,12 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                                             <?php endforeach; ?>
                                         </select>
                                     </div>
-                                    <div class="col-md-6"><label class="form-label">Via *</label><input class="form-control" id="sede_via"></div>
-                                    <div class="col-md-2"><label class="form-label">Numero civico *</label><input class="form-control" id="sede_numero_civico"></div>
-                                    <div class="col-md-3"><label class="form-label">CAP *</label><input class="form-control" id="sede_cap" maxlength="5"></div>
+                                    <div class="col-md-6"><label class="form-label" for="sede_via">Via *</label><input class="form-control" id="sede_via"></div>
+                                    <div class="col-md-2"><label class="form-label" for="sede_numero_civico">Numero civico *</label><input class="form-control" id="sede_numero_civico"></div>
+                                    <div class="col-md-3"><label class="form-label" for="sede_cap">CAP *</label><input class="form-control" id="sede_cap" maxlength="5"></div>
                                     <div class="col-md-3">
-                                        <label class="form-label">Regione *</label>
-                                        <select class="form-select js-regione" id="sede_regione" data-selected="">
+                                        <label class="form-label" for="sede_regione">Regione *</label>
+                                        <select class="form-select js-regione" id="sede_regione">
                                             <option value="">-- Seleziona --</option>
                                             <?php foreach ($REGIONI_ITALIA as $regione): ?>
                                                 <option value="<?= htmlspecialchars($regione) ?>"><?= htmlspecialchars($regione) ?></option>
@@ -924,18 +938,18 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                                         </select>
                                     </div>
                                     <div class="col-md-3">
-                                        <label class="form-label">Provincia *</label>
-                                        <select class="form-select js-provincia" id="sede_provincia" data-selected="">
+                                        <label class="form-label" for="sede_provincia">Provincia *</label>
+                                        <select class="form-select js-provincia" id="sede_provincia">
                                             <option value="">-- Seleziona prima la regione --</option>
                                         </select>
                                     </div>
                                     <div class="col-md-3">
-                                        <label class="form-label">Comune *</label>
-                                        <select class="form-select js-comune" id="sede_comune" data-selected="">
+                                        <label class="form-label" for="sede_comune">Comune *</label>
+                                        <select class="form-select js-comune" id="sede_comune">
                                             <option value="">-- Seleziona prima la provincia --</option>
                                         </select>
                                     </div>
-                                    <div class="col-12"><div class="alert alert-danger d-none mb-0" id="sede-modal-error"></div></div>
+                                    <div class="col-12"><div class="alert alert-danger d-none mb-0" id="sede-modal-error" role="alert"></div></div>
                                 </div>
                             </div>
                             <div class="modal-footer">
@@ -1035,20 +1049,47 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                 <div class="card mb-4">
                     <div class="card-header">Documenti Azienda</div>
                     <div class="card-body">
-                        <form method="post" enctype="multipart/form-data" class="row g-2 mb-3">
+                        <form method="post" enctype="multipart/form-data" class="row g-2 mb-3 align-items-end">
                             <input type="hidden" name="azione" value="upload_file">
                             <input type="hidden" name="id" value="<?= (int)$aziendaInVisualizzazione['id'] ?>">
-                            <div class="col-md-9"><input type="file" class="form-control" name="allegato" required></div>
+                            <div class="col-md-5">
+                                <label class="form-label" for="allegato">File</label>
+                                <input type="file" class="form-control" name="allegato" id="allegato" required>
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label" for="etichetta">Etichetta</label>
+                                <select class="form-select" name="etichetta" id="etichetta">
+                                    <option value="">Senza etichetta</option>
+                                    <?php foreach ($ETICHETTE_FILE as $voce): ?>
+                                        <option value="<?= htmlspecialchars($voce) ?>"><?= htmlspecialchars($voce) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
                             <div class="col-md-3 d-grid"><button class="btn btn-outline-primary" type="submit">Carica file</button></div>
+                        </form>
+                        <form method="get" class="d-flex flex-wrap align-items-center gap-2 mb-3">
+                            <input type="hidden" name="view" value="<?= $viewId ?>">
+                            <label for="etichetta_file">Filtra per etichetta</label>
+                            <select class="form-select w-auto" name="etichetta_file" id="etichetta_file">
+                                <option value="">Tutti</option>
+                                <?php foreach ($ETICHETTE_FILE as $voce): ?>
+                                    <option value="<?= htmlspecialchars($voce) ?>" <?= $filtroEtichetta === $voce ? 'selected' : '' ?>><?= htmlspecialchars($voce) ?></option>
+                                <?php endforeach; ?>
+                                <option value="senza" <?= $filtroEtichetta === 'senza' ? 'selected' : '' ?>>Senza etichetta</option>
+                            </select>
+                            <button class="btn btn-outline-secondary" type="submit">Filtra</button>
                         </form>
                         <div class="table-responsive">
                             <table class="table table-sm table-striped align-middle mb-0">
-                                <thead><tr><th>Nome file</th><th>Tipo</th><th>Dimensione</th><th>Caricato il</th><th>Azioni</th></tr></thead>
+                                <thead><tr><th>Nome file</th><th>Etichetta</th><th>Tipo</th><th>Dimensione</th><th>Caricato il</th><th>Azioni</th></tr></thead>
                                 <tbody>
-                                <?php if (!$filesAzienda): ?><tr><td colspan="5" class="text-center text-muted py-3">Nessun file caricato.</td></tr><?php endif; ?>
+                                <?php if (!$filesAzienda): ?>
+                                    <tr><td colspan="6" class="text-center text-muted py-3"><?= $filtroEtichetta !== '' ? 'Nessun documento per questa etichetta' : 'Nessun file caricato.' ?></td></tr>
+                                <?php endif; ?>
                                 <?php foreach ($filesAzienda as $file): ?>
                                     <tr>
                                         <td><?= htmlspecialchars($file['nome_originale']) ?></td>
+                                        <td><span class="badge text-bg-<?= $file['etichetta'] === null ? 'secondary' : 'primary' ?>"><?= htmlspecialchars($file['etichetta'] ?? 'Senza etichetta') ?></span></td>
                                         <td><?= htmlspecialchars($file['mime_type'] ?? '-') ?></td>
                                         <td><?= htmlspecialchars((string)$file['dimensione_bytes']) ?> bytes</td>
                                         <td><?= htmlspecialchars(formatDateIt($file['caricato_il'] ?? null)) ?></td>
@@ -1219,6 +1260,16 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
     </div>
 </div>
 <script>
+const tipologieAzienda = document.querySelectorAll('input[name="tipologia_azienda[]"]');
+if (tipologieAzienda.length) {
+    const validaTipologie = () => {
+        const scelta = [...tipologieAzienda].some(input => input.checked);
+        tipologieAzienda[0].setCustomValidity(scelta ? '' : 'Seleziona almeno una tipologia di azienda.');
+    };
+    tipologieAzienda.forEach(input => input.addEventListener('change', validaTipologie));
+    validaTipologie();
+}
+
 const comuniDatasetUrl = 'https://raw.githubusercontent.com/matteocontrini/comuni-json/master/comuni.json';
 let comuniItaliaCache = null;
 
@@ -1246,6 +1297,8 @@ function fillSelectOptions(select, values, placeholder, selectedValue = '') {
     if (!select) return;
     const normalizedSelected = (selectedValue || '').toString();
     select.innerHTML = `<option value="">${placeholder}</option>`;
+    // Conserva una selezione storica anche se il comune non figura più nel dataset.
+    if (normalizedSelected && !values.includes(normalizedSelected)) values.push(normalizedSelected);
     values.forEach((value) => {
         const option = document.createElement('option');
         option.value = value;
@@ -1255,55 +1308,10 @@ function fillSelectOptions(select, values, placeholder, selectedValue = '') {
     });
 }
 
-async function setupGeoSelectors(scope) {
-    const regioneSelect = scope.querySelector('.js-regione');
-    const provinciaSelect = scope.querySelector('.js-provincia');
-    const comuneSelect = scope.querySelector('.js-comune');
-    if (!regioneSelect || !provinciaSelect || !comuneSelect) return;
-
-    try {
-        const dataset = await loadComuniDataset();
-        const selectedProvincia = provinciaSelect.dataset.selected || '';
-        const selectedComune = comuneSelect.dataset.selected || '';
-
-        const refreshProvince = () => {
-            const regione = regioneSelect.value;
-            const province = [...new Set(dataset.filter((item) => normalizeRegione(item) === regione).map(normalizeProvincia).filter(Boolean))].sort();
-            fillSelectOptions(provinciaSelect, province, regione ? '-- Seleziona --' : '-- Seleziona prima la regione --', provinciaSelect.dataset.selected || '');
-            provinciaSelect.dataset.selected = '';
-            refreshComuni();
-        };
-
-        const refreshComuni = () => {
-            const regione = regioneSelect.value;
-            const provincia = provinciaSelect.value;
-            const comuni = [...new Set(dataset
-                .filter((item) => normalizeRegione(item) === regione && normalizeProvincia(item) === provincia)
-                .map(normalizeComune)
-                .filter(Boolean))]
-                .sort((a, b) => a.localeCompare(b, 'it'));
-            fillSelectOptions(comuneSelect, comuni, provincia ? '-- Seleziona --' : '-- Seleziona prima la provincia --', comuneSelect.dataset.selected || '');
-            comuneSelect.dataset.selected = '';
-        };
-
-        regioneSelect.addEventListener('change', refreshProvince);
-        provinciaSelect.addEventListener('change', refreshComuni);
-
-        if (selectedProvincia) provinciaSelect.dataset.selected = selectedProvincia;
-        if (selectedComune) comuneSelect.dataset.selected = selectedComune;
-        refreshProvince();
-    } catch (error) {
-        fillSelectOptions(provinciaSelect, [], 'Errore caricamento province');
-        fillSelectOptions(comuneSelect, [], 'Errore caricamento comuni');
-    }
-}
-
-
 const sediAziendali = <?= $sediFormJson ?: '[]' ?>;
 const referentiAziendali = <?= $referentiFormJson ?: '[]' ?>;
 const sediHiddenFields = document.getElementById('sedi-hidden-fields');
 const sediTableBody = document.getElementById('sedi-table-body');
-const sedeModalForm = document.getElementById('sede-modal-form');
 const sedeModalElement = document.getElementById('modalSede');
 const sedeModalError = document.getElementById('sede-modal-error');
 const referentiHiddenFields = document.getElementById('referenti-hidden-fields');
@@ -1318,22 +1326,6 @@ function addHiddenInput(container, name, value) {
     input.name = name;
     input.value = value || '';
     container.appendChild(input);
-}
-
-function resetSedeModal() {
-    if (!sedeModalForm) return;
-    ['sede_tipo', 'sede_via', 'sede_numero_civico', 'sede_cap', 'sede_regione'].forEach((id) => {
-        const field = document.getElementById(id);
-        if (field) field.value = '';
-    });
-    const provincia = document.getElementById('sede_provincia');
-    const comune = document.getElementById('sede_comune');
-    if (provincia) fillSelectOptions(provincia, [], '-- Seleziona prima la regione --');
-    if (comune) fillSelectOptions(comune, [], '-- Seleziona prima la provincia --');
-    if (sedeModalError) {
-        sedeModalError.classList.add('d-none');
-        sedeModalError.textContent = '';
-    }
 }
 
 function renderSedi() {
@@ -1376,10 +1368,19 @@ function renderSedi() {
         });
 
         const actionsCell = document.createElement('td');
+        actionsCell.className = 'text-nowrap';
+        const editButton = document.createElement('button');
+        editButton.type = 'button';
+        editButton.className = 'btn btn-sm btn-outline-primary me-2';
+        editButton.textContent = 'Modifica';
+        editButton.dataset.bsToggle = 'modal';
+        editButton.dataset.bsTarget = '#modalSede';
+        editButton.dataset.index = index;
+        actionsCell.appendChild(editButton);
         const removeButton = document.createElement('button');
         removeButton.type = 'button';
         removeButton.className = 'btn btn-sm btn-outline-danger';
-        removeButton.textContent = 'Rimuovi';
+        removeButton.textContent = 'Elimina';
         removeButton.addEventListener('click', () => {
             sediAziendali.splice(index, 1);
             renderSedi();
@@ -1416,25 +1417,96 @@ function validateSede(sede) {
 }
 
 if (sedeModalElement) {
-    sedeModalElement.addEventListener('hidden.bs.modal', resetSedeModal);
-}
+    const regione = document.getElementById('sede_regione');
+    const provincia = document.getElementById('sede_provincia');
+    const comune = document.getElementById('sede_comune');
+    const titolo = document.getElementById('modalSedeLabel');
+    const salva = document.getElementById('salva-sede');
+    let indiceModifica = null;
+    let apertura = 0;
+    let dataset = [];
 
-const salvaSedeButton = document.getElementById('salva-sede');
-if (salvaSedeButton) {
-    salvaSedeButton.addEventListener('click', () => {
+    function refreshComuni(selezionato = '') {
+        const comuni = [...new Set(dataset
+            .filter(item => normalizeRegione(item) === regione.value && normalizeProvincia(item) === provincia.value)
+            .map(normalizeComune).filter(Boolean))]
+            .sort((a, b) => a.localeCompare(b, 'it'));
+        fillSelectOptions(comune, comuni, provincia.value ? '-- Seleziona --' : '-- Seleziona prima la provincia --', selezionato);
+    }
+
+    function refreshProvince(sede = {}) {
+        const province = [...new Set(dataset
+            .filter(item => normalizeRegione(item) === regione.value)
+            .map(normalizeProvincia).filter(Boolean))].sort();
+        fillSelectOptions(provincia, province, regione.value ? '-- Seleziona --' : '-- Seleziona prima la regione --', sede.provincia);
+        refreshComuni(sede.comune);
+    }
+
+    regione.addEventListener('change', () => refreshProvince());
+    provincia.addEventListener('change', () => refreshComuni());
+
+    sedeModalElement.addEventListener('show.bs.modal', async event => {
+        const corrente = ++apertura;
+        const index = event.relatedTarget?.dataset.index;
+        indiceModifica = index === undefined ? null : Number(index);
+        const sede = sediAziendali[indiceModifica];
+        if (sede) {
+            titolo.textContent = 'Modifica sede';
+            salva.textContent = 'Salva modifiche';
+            document.getElementById('sede_tipo').value = sede.tipo_sede;
+            document.getElementById('sede_via').value = sede.via;
+            document.getElementById('sede_numero_civico').value = sede.numero_civico;
+            document.getElementById('sede_cap').value = sede.cap;
+        }
+        regione.disabled = salva.disabled = true;
+        try {
+            dataset = await loadComuniDataset();
+        } catch {
+            if (corrente !== apertura) return;
+            sedeModalError.textContent = 'Impossibile caricare province e comuni. Chiudi e riapri la finestra per riprovare.';
+            sedeModalError.classList.remove('d-none');
+        }
+        // Una richiesta lenta può terminare dopo la chiusura o la riapertura del popup.
+        if (corrente !== apertura) return;
+        regione.value = sede?.regione || '';
+        if (sede?.regione && !regione.value) {
+            const storica = new Option(sede.regione, sede.regione, false, true);
+            storica.dataset.storica = '1';
+            regione.add(storica);
+        }
+        refreshProvince(sede);
+        regione.disabled = !dataset.length;
+        salva.disabled = !dataset.length && !sede;
+    });
+
+    sedeModalElement.addEventListener('hidden.bs.modal', () => {
+        apertura++;
+        indiceModifica = null;
+        if (regione.lastElementChild?.dataset.storica) regione.lastElementChild.remove();
+        titolo.textContent = 'Aggiungi Sede';
+        salva.textContent = 'Salva Sede';
+        sedeModalElement.querySelectorAll('input, select').forEach(field => { field.value = ''; });
+        refreshProvince();
+        sedeModalError.classList.add('d-none');
+        sedeModalError.textContent = '';
+    });
+
+    salva.addEventListener('click', () => {
         const sede = readSedeModal();
         const error = validateSede(sede);
         if (error) {
-            if (sedeModalError) {
-                sedeModalError.textContent = error;
-                sedeModalError.classList.remove('d-none');
-            }
+            sedeModalError.textContent = error;
+            sedeModalError.classList.remove('d-none');
             return;
         }
-        sediAziendali.push(sede);
+        salva.disabled = true;
+        if (indiceModifica === null) {
+            sediAziendali.push(sede);
+        } else {
+            sediAziendali[indiceModifica] = sede;
+        }
         renderSedi();
-        const modal = bootstrap.Modal.getInstance(sedeModalElement) || new bootstrap.Modal(sedeModalElement);
-        modal.hide();
+        bootstrap.Modal.getInstance(sedeModalElement).hide();
     });
 }
 
@@ -1536,8 +1608,6 @@ if (salvaReferenteButton) {
     });
 }
 
-if (sedeModalForm) setupGeoSelectors(sedeModalForm);
-document.querySelectorAll('form').forEach((form) => { setupGeoSelectors(form); });
 renderSedi();
 renderReferenti();
 </script>

@@ -3,6 +3,7 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/company.php';
+require_once __DIR__ . '/includes/offerte_schema.php';
 
 $SERVIZI = [
     'SISTEMI DI GESTIONE AZIENDALE', 'SICUREZZA', 'FORMAZIONE', 'FINANZA AGEVOLATA', 'CONSULENZA SOA', 'ALTRE CONSULENZE',
@@ -17,7 +18,7 @@ $DETTAGLI_SERVIZIO = [
     'CONSULENZA SOA' => ['NUOVA ATTESTAZIONE', 'VERIFICA TRIENNALE', 'VERIFICA QUINQUENNALE', 'VARIAZIONE', 'ALTRO'],
     'ALTRE CONSULENZE' => ['MARKETING', 'PIANI STRATEGICI', 'CONTROLLO DI GESTIONE', 'ALTRO'],
 ];
-$MODALITA_PAGAMENTO = ['30-60 FMDF','Bonifico Bancario f.m.v.f','da definire','RI.BA.','RID','rid 06 mensilità','rimessa diretta','Rimessa Diretta'];
+$MODALITA_PAGAMENTO = ['30-60 FMDF','Bonifico Bancario f.m.v.f','da definire','RI.BA.','RID','rid 06 mensilità','Rimessa Diretta'];
 $TIPOLOGIE_AZIENDA = ['Promotore', 'Fornitore', 'Partner', 'Cliente'];
 $ORGANICO_OPTIONS = AZIENDA_ORGANICO_OPTIONS;
 $FATTURATO_OPTIONS = AZIENDA_FATTURATO_OPTIONS;
@@ -166,20 +167,20 @@ function sediAziendaTesto(PDO $pdo, int $aziendaId): string
     return $opzioni[0]['value'] ?? '';
 }
 
-function ensureCommessa(PDO $pdo, int $offertaId, string $consulente): ?string
+function normalizePaymentMethod(string $value): string
 {
-    $check = $pdo->prepare('SELECT id, protocollo FROM commesse WHERE offerta_id = :offerta_id LIMIT 1');
+    return $value === 'rimessa diretta' ? 'Rimessa Diretta' : $value;
+}
+
+// L'assegnazione è gestita solo dall'azione condivisa tra Bacheca e scheda.
+function ensureCommessa(PDO $pdo, int $offertaId, string $consulente): array
+{
+    $check = $pdo->prepare('SELECT id FROM commesse WHERE offerta_id = :offerta_id FOR UPDATE');
     $check->execute([':offerta_id' => $offertaId]);
     $existing = $check->fetch();
 
     if ($existing) {
-        $upd = $pdo->prepare('UPDATE commesse SET consulente_codice = :codice, consulente_nome = :nome WHERE id = :id');
-        $upd->execute([
-            ':codice' => substr($consulente, 0, 2),
-            ':nome' => $consulente,
-            ':id' => $existing['id'],
-        ]);
-        return null;
+        return [(int)$existing['id'], null];
     }
 
     $anno = (int) date('Y');
@@ -195,103 +196,18 @@ function ensureCommessa(PDO $pdo, int $offertaId, string $consulente): ?string
         ':numero' => $numero,
         ':anno' => $anno,
         ':protocollo' => $protocollo,
-        ':codice' => substr($consulente, 0, 2),
+        ':codice' => mb_substr($consulente, 0, 2),
         ':nome' => $consulente,
     ]);
 
-    $commessaId = (int) $pdo->lastInsertId();
-    $pdo->prepare(
-        'INSERT INTO commessa_momenti_lavorazione (commessa_id, data_momento, tipologia, valore_giornaliero_uomo, costo_totale, ore, giorni, numero_incontri, ore_studio, data_prevista)
-         SELECT :commessa_id, om.data_momento, om.tipologia, om.valore_giornaliero_uomo, om.costo_totale, om.ore, om.giorni, om.numero_incontri, om.ore_studio, om.data_prevista
-         FROM offerta_momenti_lavorazione om
-         WHERE om.offerta_id = :offerta_id'
-    )->execute([
-        ':commessa_id' => $commessaId,
-        ':offerta_id' => $offertaId,
-    ]);
-
-    return $protocollo;
+    return [(int)$pdo->lastInsertId(), $protocollo];
 }
 
 $errors = [];
 $success = null;
 if (!isLoggedIn()) { header('Location: login.php'); exit; }
 
-$pdo->exec("CREATE TABLE IF NOT EXISTS offerte (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    protocollo_numero INT UNSIGNED NOT NULL,
-    anno_riferimento YEAR NOT NULL,
-    protocollo VARCHAR(20) NOT NULL UNIQUE,
-    servizio VARCHAR(80) NOT NULL,
-    tipo_dettaglio VARCHAR(30) NOT NULL,
-    dettaglio_servizio VARCHAR(120) NOT NULL,
-    stato VARCHAR(20) NOT NULL DEFAULT 'In Elaborazione',
-    specifiche_oggetto TEXT NULL,
-    sede_erogazione_servizio TEXT NULL,
-    azienda_id INT UNSIGNED NULL,
-    rco_utente_id INT UNSIGNED NULL,
-    segnalato_da_utente_id INT UNSIGNED NULL,
-    data_offerta DATE NULL,
-    validita_giorni INT UNSIGNED NULL,
-    data_scadenza DATE NULL,
-    note TEXT NULL,
-    promotore_azienda_id INT UNSIGNED NULL,
-    commissione_tipo VARCHAR(20) NULL,
-    commissione_valore DECIMAL(10,2) NULL,
-    modalita_pagamento VARCHAR(80) NULL,
-    sconto_percentuale DECIMAL(5,2) NULL,
-    consulente_incaricato VARCHAR(100) NULL,
-    responsabile_area_utente_id INT UNSIGNED NULL,
-    creato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    aggiornato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_protocollo_anno (protocollo_numero, anno_riferimento)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-$pdo->exec("CREATE TABLE IF NOT EXISTS commesse (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    offerta_id INT UNSIGNED NOT NULL UNIQUE,
-    protocollo_numero INT UNSIGNED NOT NULL,
-    anno_riferimento YEAR NOT NULL,
-    protocollo VARCHAR(20) NOT NULL UNIQUE,
-    consulente_codice VARCHAR(2) NOT NULL,
-    consulente_nome VARCHAR(100) NOT NULL,
-    creata_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_commesse_num_anno (protocollo_numero, anno_riferimento),
-    CONSTRAINT fk_commessa_offerta FOREIGN KEY (offerta_id) REFERENCES offerte(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-$pdo->exec("CREATE TABLE IF NOT EXISTS commessa_momenti_lavorazione (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    commessa_id INT UNSIGNED NOT NULL,
-    data_momento DATE NOT NULL,
-    tipologia VARCHAR(120) NOT NULL,
-    valore_giornaliero_uomo DECIMAL(12,2) NOT NULL,
-    costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0,
-    ore DECIMAL(8,2) NOT NULL DEFAULT 0,
-    giorni DECIMAL(8,2) NOT NULL DEFAULT 0,
-    numero_incontri INT UNSIGNED NOT NULL DEFAULT 0,
-    ore_studio VARCHAR(5) NULL,
-    data_prevista DATE NULL,
-    completato TINYINT(1) NOT NULL DEFAULT 0,
-    completato_il DATETIME NULL,
-    creato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-$pdo->exec("CREATE TABLE IF NOT EXISTS offerta_momenti_lavorazione (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    offerta_id INT UNSIGNED NOT NULL,
-    data_momento DATE NOT NULL,
-    tipologia VARCHAR(120) NOT NULL,
-    valore_giornaliero_uomo DECIMAL(12,2) NOT NULL,
-    costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0,
-    ore DECIMAL(8,2) NOT NULL DEFAULT 0,
-    giorni DECIMAL(8,2) NOT NULL DEFAULT 0,
-    numero_incontri INT UNSIGNED NOT NULL DEFAULT 0,
-    ore_studio VARCHAR(5) NULL,
-    data_prevista DATE NULL,
-    creato_il TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_offerta_momento_offerta FOREIGN KEY (offerta_id) REFERENCES offerte(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+ensureOfferJobSchema($pdo);
 
 $pdo->exec("CREATE TABLE IF NOT EXISTS offerte_file (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -315,19 +231,6 @@ $pdo->exec("ALTER TABLE offerte MODIFY COLUMN stato VARCHAR(20) NOT NULL DEFAULT
 $pdo->exec("UPDATE offerte SET stato = 'Approvata e Inviata' WHERE stato = 'Inviata'");
 $pdo->exec("ALTER TABLE offerte MODIFY COLUMN sede_erogazione_servizio TEXT NULL");
 $pdo->exec("UPDATE offerte SET stato = 'In Elaborazione' WHERE stato IN ('Generata', 'In Lavorazione')");
-if (!(bool)$pdo->query("SHOW COLUMNS FROM offerta_momenti_lavorazione LIKE 'costo_totale'")->fetch()) {
-    $pdo->exec("ALTER TABLE offerta_momenti_lavorazione ADD COLUMN costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER valore_giornaliero_uomo");
-}
-if (!(bool)$pdo->query("SHOW COLUMNS FROM commessa_momenti_lavorazione LIKE 'costo_totale'")->fetch()) {
-    $pdo->exec("ALTER TABLE commessa_momenti_lavorazione ADD COLUMN costo_totale DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER valore_giornaliero_uomo");
-}
-
-foreach (['offerta_momenti_lavorazione', 'commessa_momenti_lavorazione'] as $tabellaMomenti) {
-    $colonnaTipo = $pdo->query("SHOW COLUMNS FROM $tabellaMomenti LIKE 'tipologia'")->fetch();
-    if ($colonnaTipo && strtolower($colonnaTipo['Type']) !== 'varchar(120)') {
-        $pdo->exec("ALTER TABLE $tabellaMomenti MODIFY COLUMN tipologia VARCHAR(120) NOT NULL");
-    }
-}
 
 $utenti = $pdo->query('SELECT id, nome, cognome FROM utenti ORDER BY nome, cognome')->fetchAll();
 $utentiRcoAzienda = companyRcoUsers($pdo);
@@ -374,6 +277,7 @@ if ($editId > 0) {
     $stMom->execute([':offerta_id' => $editId]);
     $momentiOfferta = $stMom->fetchAll();
 }
+$momentiVersione = offerMomentsVersion($momentiOfferta);
 
 if($_SERVER['REQUEST_METHOD']==='POST'){
     $azione=$_POST['azione']??'';
@@ -443,32 +347,16 @@ if($_SERVER['REQUEST_METHOD']==='POST'){
         $id=(int)($_POST['id']??0);
         $servizio=trim($_POST['servizio']??''); $dettaglioServizio=trim($_POST['dettaglio_servizio']??'');
         $stato=trim($_POST['stato']??'In Elaborazione');
-        $responsabileAreaUtenteId = null;
-        // Il consulente può essere assegnato esclusivamente dalla Bacheca del responsabile.
-        $consulenteIncaricato='';
-        if($id>0){
-            $stmtConsulente=$pdo->prepare('SELECT consulente_incaricato, responsabile_area_utente_id FROM offerte WHERE id=:id');
-            $stmtConsulente->execute([':id'=>$id]);
-            $assegnazioneEsistente = $stmtConsulente->fetch() ?: [];
-            $consulenteIncaricato = trim((string)($assegnazioneEsistente['consulente_incaricato'] ?? ''));
-            $responsabileAreaUtenteId = $assegnazioneEsistente['responsabile_area_utente_id'] ?? null;
-        }
         $specificheOggetto=trim($_POST['specifiche_oggetto']??''); $sedeErogazione=trim($_POST['sede_erogazione_servizio']??'');
         $aziendaId = ($_POST['azienda_id'] ?? '') !== '' ? (int) $_POST['azienda_id'] : null;
         if ($sedeErogazione === '' && $aziendaId !== null) {
             $sedeErogazione = sediAziendaTesto($pdo, $aziendaId);
         }
         $rcoUtenteId=(int)($_POST['rco_utente_id']??0);
-        $segnalatoDaUtenteId = null;
-        if ($id > 0) {
-            $stmtSegnalato = $pdo->prepare('SELECT segnalato_da_utente_id FROM offerte WHERE id=:id');
-            $stmtSegnalato->execute([':id' => $id]);
-            $segnalatoDaUtenteId = $stmtSegnalato->fetchColumn() ?: null;
-        }
         $dataOfferta=normalizeDateForDb($_POST['data_offerta']??'') ?? ''; $validitaGiorniInput=trim($_POST['validita_giorni']??''); $dataScadenza=normalizeDateForDb($_POST['data_scadenza']??'') ?? '';
         $note=trim($_POST['note']??''); $promotoreAziendaId=($_POST['promotore_azienda_id']??'')!==''?(int)$_POST['promotore_azienda_id']:null;
         $commissioneTipo=trim($_POST['commissione_tipo']??''); $commissioneValoreInput=trim($_POST['commissione_valore']??'');
-        $modalitaPagamento=trim($_POST['modalita_pagamento']??''); $scontoInput=trim($_POST['sconto_percentuale']??'');
+        $modalitaPagamento=normalizePaymentMethod(trim($_POST['modalita_pagamento']??'')); $scontoInput=trim($_POST['sconto_percentuale']??'');
 
         if(!in_array($servizio,$SERVIZI,true)) $errors[]='Servizio non valido.';
         if(!in_array($stato,$STATI_OFFERTA,true)) $errors[]='Stato offerta non valido.';
@@ -489,95 +377,66 @@ if($_SERVER['REQUEST_METHOD']==='POST'){
         $commissioneValore=$commissioneValoreInput!==''?(float)str_replace(',','.',$commissioneValoreInput):null; if($commissioneValore!==null&&$commissioneValore<0)$errors[]='Commissione non valida.';
         $sconto=(float)str_replace(',','.',$scontoInput); if($scontoInput===''||$sconto<0||$sconto>100)$errors[]='% Sconto obbligatorio e tra 0 e 100.';
 
-        $momDataInput = $_POST['momento_data_momento'] ?? [];
-        $momTipInput = $_POST['momento_tipologia'] ?? [];
-        $momValInput = $_POST['momento_valore_giornaliero_uomo'] ?? [];
-        $momCostoInput = $_POST['momento_costo_totale'] ?? [];
-        foreach ($momDataInput as $i => $dataMomento) {
-            $dataMomento = normalizeDateForDb($dataMomento) ?? '';
-            $tipoMomento = trim((string)($momTipInput[$i] ?? ''));
-            $valoreMomento = trim((string)($momValInput[$i] ?? ''));
-            $costoMomento = trim((string)($momCostoInput[$i] ?? ''));
-            // The initial empty row has a suggested typology but no entered values.
-            if ($dataMomento === '' && $valoreMomento === '' && $costoMomento === ''
-                && ($tipoMomento === '' || $tipoMomento === 'Apertura')) continue;
-            if (!validOfferDate($dataMomento)) $errors[] = 'Data del momento di lavorazione non valida.';
-            if ($tipoMomento === '' || mb_strlen($tipoMomento) > 120) $errors[] = 'Tipologia obbligatoria e massimo 120 caratteri.';
-            if (!is_numeric(str_replace(',', '.', $valoreMomento)) || (float)str_replace(',', '.', $valoreMomento) < 0) $errors[] = 'Valore giornaliero del momento non valido.';
+        try {
+            $inputMomenti = readOfferMoments($_POST);
+            $momentiValidati = validateOfferMoments($inputMomenti, $errors);
+            if ($id > 0 && isset($_POST['momenti_versione'])) {
+                if (!is_string($_POST['momenti_versione'])) throw new DomainException('Versione preventivo non valida.');
+                $momentiVersione = $_POST['momenti_versione'];
+            }
+        } catch (DomainException $e) {
+            $errors[] = $e->getMessage();
         }
 
-        if(!$errors){
+        if (!$errors) {
             $tipoDettaglio=$servizio==='SISTEMI DI GESTIONE AZIENDALE'?'SottoServizio':'Servizio Specifico';
             $params=[
                 ':servizio'=>$servizio, ':tipo_dettaglio'=>$tipoDettaglio, ':dettaglio_servizio'=>$dettaglioServizio, ':stato'=>$stato,
                 ':specifiche_oggetto'=>$specificheOggetto!==''?$specificheOggetto:null, ':sede_erogazione_servizio'=>$sedeErogazione!==''?$sedeErogazione:null,
                 ':azienda_id'=>$aziendaId,
-                ':rco_utente_id'=>$rcoUtenteId, ':segnalato_da_utente_id'=>$segnalatoDaUtenteId, ':data_offerta'=>$dataOfferta,
+                ':rco_utente_id'=>$rcoUtenteId, ':data_offerta'=>$dataOfferta,
                 ':validita_giorni'=>$validitaGiorni, ':data_scadenza'=>$dataScadenza!==''?$dataScadenza:null, ':note'=>$note!==''?$note:null,
                 ':promotore_azienda_id'=>$promotoreAziendaId, ':commissione_tipo'=>$commissioneTipo!==''?$commissioneTipo:null,
                 ':commissione_valore'=>$commissioneValore, ':modalita_pagamento'=>$modalitaPagamento, ':sconto_percentuale'=>number_format($sconto,2,'.',''),
-                ':responsabile_area_utente_id'=>$responsabileAreaUtenteId,
             ];
-            if($id>0){
-                $sql='UPDATE offerte SET servizio=:servizio,tipo_dettaglio=:tipo_dettaglio,dettaglio_servizio=:dettaglio_servizio,stato=:stato,specifiche_oggetto=:specifiche_oggetto,sede_erogazione_servizio=:sede_erogazione_servizio,azienda_id=:azienda_id,rco_utente_id=:rco_utente_id,segnalato_da_utente_id=:segnalato_da_utente_id,data_offerta=:data_offerta,validita_giorni=:validita_giorni,data_scadenza=:data_scadenza,note=:note,promotore_azienda_id=:promotore_azienda_id,commissione_tipo=:commissione_tipo,commissione_valore=:commissione_valore,modalita_pagamento=:modalita_pagamento,sconto_percentuale=:sconto_percentuale,responsabile_area_utente_id=:responsabile_area_utente_id WHERE id=:id';
-                $params[':id']=$id; $pdo->prepare($sql)->execute($params); $offertaIdForCommessa=$id; $success='Offerta aggiornata correttamente.';
-            } else {
-                $anno=(int)date('Y'); $stn=$pdo->prepare('SELECT COALESCE(MAX(protocollo_numero),0)+1 FROM offerte WHERE anno_riferimento=:anno'); $stn->execute([':anno'=>$anno]);
-                $num=(int)$stn->fetchColumn(); $protocollo=$num.'/'.$anno;
-                $sql='INSERT INTO offerte (protocollo_numero,anno_riferimento,protocollo,servizio,tipo_dettaglio,dettaglio_servizio,stato,specifiche_oggetto,sede_erogazione_servizio,azienda_id,rco_utente_id,segnalato_da_utente_id,data_offerta,validita_giorni,data_scadenza,note,promotore_azienda_id,commissione_tipo,commissione_valore,modalita_pagamento,sconto_percentuale,consulente_incaricato,responsabile_area_utente_id)
-                      VALUES (:protocollo_numero,:anno_riferimento,:protocollo,:servizio,:tipo_dettaglio,:dettaglio_servizio,:stato,:specifiche_oggetto,:sede_erogazione_servizio,:azienda_id,:rco_utente_id,:segnalato_da_utente_id,:data_offerta,:validita_giorni,:data_scadenza,:note,:promotore_azienda_id,:commissione_tipo,:commissione_valore,:modalita_pagamento,:sconto_percentuale,:consulente_incaricato,:responsabile_area_utente_id)';
-                $pdo->prepare($sql)->execute($params+[':protocollo_numero'=>$num,':anno_riferimento'=>$anno,':protocollo'=>$protocollo,':consulente_incaricato'=>null]);
-                $offertaIdForCommessa=(int)$pdo->lastInsertId(); $success='Offerta creata correttamente con protocollo: '.$protocollo;
-            }
+            try {
+                $pdo->beginTransaction();
+                $consulente = 'N/D';
+                if ($id > 0) {
+                    $lock = $pdo->prepare('SELECT consulente_incaricato FROM offerte WHERE id=? FOR UPDATE');
+                    $lock->execute([$id]);
+                    $original = $lock->fetch();
+                    if (!$original) throw new DomainException('Offerta non trovata.');
+                    $consulente = trim((string)$original['consulente_incaricato']) ?: 'N/D';
+                    $sql='UPDATE offerte SET servizio=:servizio,tipo_dettaglio=:tipo_dettaglio,dettaglio_servizio=:dettaglio_servizio,stato=:stato,specifiche_oggetto=:specifiche_oggetto,sede_erogazione_servizio=:sede_erogazione_servizio,azienda_id=:azienda_id,rco_utente_id=:rco_utente_id,data_offerta=:data_offerta,validita_giorni=:validita_giorni,data_scadenza=:data_scadenza,note=:note,promotore_azienda_id=:promotore_azienda_id,commissione_tipo=:commissione_tipo,commissione_valore=:commissione_valore,modalita_pagamento=:modalita_pagamento,sconto_percentuale=:sconto_percentuale WHERE id=:id';
+                    $params[':id']=$id; $pdo->prepare($sql)->execute($params); $offertaIdForCommessa=$id; $success='Offerta aggiornata correttamente.';
+                } else {
+                    $anno=(int)date('Y'); $stn=$pdo->prepare('SELECT COALESCE(MAX(protocollo_numero),0)+1 FROM offerte WHERE anno_riferimento=:anno'); $stn->execute([':anno'=>$anno]);
+                    $num=(int)$stn->fetchColumn(); $protocollo=$num.'/'.$anno;
+                    $sql='INSERT INTO offerte (protocollo_numero,anno_riferimento,protocollo,servizio,tipo_dettaglio,dettaglio_servizio,stato,specifiche_oggetto,sede_erogazione_servizio,azienda_id,rco_utente_id,segnalato_da_utente_id,data_offerta,validita_giorni,data_scadenza,note,promotore_azienda_id,commissione_tipo,commissione_valore,modalita_pagamento,sconto_percentuale,consulente_incaricato,responsabile_area_utente_id)
+                          VALUES (:protocollo_numero,:anno_riferimento,:protocollo,:servizio,:tipo_dettaglio,:dettaglio_servizio,:stato,:specifiche_oggetto,:sede_erogazione_servizio,:azienda_id,:rco_utente_id,NULL,:data_offerta,:validita_giorni,:data_scadenza,:note,:promotore_azienda_id,:commissione_tipo,:commissione_valore,:modalita_pagamento,:sconto_percentuale,:consulente_incaricato,NULL)';
+                    $pdo->prepare($sql)->execute($params+[':protocollo_numero'=>$num,':anno_riferimento'=>$anno,':protocollo'=>$protocollo,':consulente_incaricato'=>null]);
+                    $offertaIdForCommessa=(int)$pdo->lastInsertId(); $success='Offerta creata correttamente con protocollo: '.$protocollo;
+                }
 
-            $momData = $_POST['momento_data_momento'] ?? [];
-            $momTip = $_POST['momento_tipologia'] ?? [];
-            $momVal = $_POST['momento_valore_giornaliero_uomo'] ?? [];
-            $momCostoTot = $_POST['momento_costo_totale'] ?? [];
-            if (is_array($momData) && is_array($momTip) && is_array($momVal)) {
-                $pdo->prepare('DELETE FROM offerta_momenti_lavorazione WHERE offerta_id = :offerta_id')->execute([':offerta_id' => $offertaIdForCommessa]);
-                $rows = max(count($momData), count($momTip), count($momVal));
-                $insMomOff = $pdo->prepare('INSERT INTO offerta_momenti_lavorazione (offerta_id, data_momento, tipologia, valore_giornaliero_uomo, costo_totale, ore, giorni) VALUES (:offerta_id, :data_momento, :tipologia, :valore, :costo_totale, :ore, :giorni)');
-                for ($i = 0; $i < $rows; $i++) {
-                    $d = normalizeDateForDb($momData[$i] ?? '') ?? '';
-                    $t = trim((string)($momTip[$i] ?? ''));
-                    $v = str_replace(',', '.', trim((string)($momVal[$i] ?? '')));
-                    $ct = str_replace(',', '.', trim((string)($momCostoTot[$i] ?? '0')));
-                    if ($d === '' && $t === '' && $v === '' && $ct === '') continue;
-                    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $d)) continue;
-                    if ($t === '' || mb_strlen($t) > 120) continue;
-                    if (!is_numeric($v) || (float)$v < 0) continue;
-                    if (!is_numeric($ct) || (float)$ct < 0) $ct = '0';
-                    $giorniCalc = 0;
-                    $oreCalc = 0;
-                    if ((float)$v > 0 && (float)$ct > 0) {
-                        $giorniInteri = (int) floor((float)$ct / (float)$v);
-                        $costoResiduo = (float)$ct - ($giorniInteri * (float)$v);
-                        $oreResidue = (int) ceil(($costoResiduo / (float)$v) * 8);
-                        if ($oreResidue >= 8) {
-                            $giorniInteri += (int) floor($oreResidue / 8);
-                            $oreResidue = $oreResidue % 8;
-                        }
-                        $giorniCalc = $giorniInteri;
-                        $oreCalc = $oreResidue;
-                    }
-                    $insMomOff->execute([
-                        ':offerta_id' => $offertaIdForCommessa,
-                        ':data_momento' => $d,
-                        ':tipologia' => $t,
-                        ':valore' => number_format((float)$v, 2, '.', ''),
-                        ':costo_totale' => number_format((float)$ct, 2, '.', ''),
-                        ':ore' => number_format((float)$oreCalc, 2, '.', ''),
-                        ':giorni' => number_format((float)$giorniCalc, 2, '.', ''),
-                    ]);
+                [$commessaId, $nuovaCommessa] = ensureCommessa($pdo, $offertaIdForCommessa, $consulente);
+                saveOfferMoments($pdo, $offertaIdForCommessa, $commessaId, $momentiValidati,
+                    $id > 0 && isset($_POST['momenti_versione']) ? $momentiVersione : null);
+                $pdo->commit();
+                if ($nuovaCommessa) $success .= ' | Commessa generata: ' . $nuovaCommessa;
+                $action = 'list';
+                $editId = 0;
+                $offertaInModifica = null;
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                $success = null;
+                if ($e instanceof DomainException) {
+                    $errors[] = $e->getMessage();
+                } else {
+                    error_log('Salvataggio offerta #' . $id . ': ' . $e->getMessage());
+                    $errors[] = 'Salvataggio annullato. Nessuna modifica applicata all’offerta o alla commessa.';
                 }
             }
-
-            $consulentePerCommessa = $consulenteIncaricato !== '' ? $consulenteIncaricato : 'N/D';
-            $nuovaCommessa = ensureCommessa($pdo, $offertaIdForCommessa, $consulentePerCommessa);
-            if($nuovaCommessa){ $success .= ' | Commessa generata: ' . $nuovaCommessa; }
-
-            $action='list'; $editId=0; $offertaInModifica=null;
         }
     }
 }
@@ -604,16 +463,9 @@ $stL=$pdo->prepare($sqlList); $stL->execute($params); $offerte=$stL->fetchAll();
 $utenteLoggato=currentUser(); $formData=$offertaInModifica?:[];
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['azione'] ?? '') === 'save' && $errors) {
     $formData = $_POST;
-    $momentiOfferta = [];
-    foreach (($_POST['momento_data_momento'] ?? []) as $i => $dataMomento) {
-        $momentiOfferta[] = [
-            'data_momento' => $dataMomento,
-            'tipologia' => $_POST['momento_tipologia'][$i] ?? '',
-            'valore_giornaliero_uomo' => $_POST['momento_valore_giornaliero_uomo'][$i] ?? '',
-            'costo_totale' => $_POST['momento_costo_totale'][$i] ?? '',
-        ];
-    }
+    $momentiOfferta = $inputMomenti ?? $momentiOfferta;
 }
+$formData['modalita_pagamento'] = normalizePaymentMethod($formData['modalita_pagamento'] ?? '');
 renderHeader('Simplex - Offerte');
 ?>
 <div class="container-fluid"><div class="row">
@@ -790,7 +642,8 @@ renderHeader('Simplex - Offerte');
             <?php $momRows = $momentiOfferta ?: [['data_momento'=>'','tipologia'=>'Apertura','valore_giornaliero_uomo'=>'','costo_totale'=>'','ore'=>'0','giorni'=>'0']]; ?>
             <?php foreach($momRows as $m): ?>
                 <tr>
-                    <td><input type="text" class="form-control js-offer-date" name="momento_data_momento[]" placeholder="gg/mm/aaaa" value="<?= htmlspecialchars(formatDateInputIt($m['data_momento'] ?? '')) ?>"></td>
+                    <td><input type="hidden" name="momento_id[]" value="<?= htmlspecialchars((string)($m['id'] ?? '')) ?>">
+                        <input type="text" class="form-control js-offer-date" name="momento_data_momento[]" placeholder="gg/mm/aaaa" value="<?= htmlspecialchars(formatDateInputIt($m['data_momento'] ?? '')) ?>"></td>
                     <td><input class="form-control" name="momento_tipologia[]" list="tipologie-momento" maxlength="120" value="<?= htmlspecialchars($m['tipologia'] ?? '') ?>" placeholder="Seleziona o scrivi una tipologia"></td>
                     <td><input type="number" min="0" step="0.01" class="form-control momento-costo" name="momento_costo_totale[]" value="<?= htmlspecialchars((string)($m['costo_totale'] ?? ((float)($m['valore_giornaliero_uomo'] ?? 0) * (float)($m['giorni'] ?? 0))) ) ?>"></td>
                     <td><input type="number" min="0" step="0.01" class="form-control momento-valore" name="momento_valore_giornaliero_uomo[]" value="<?= htmlspecialchars((string)($m['valore_giornaliero_uomo'] ?? '')) ?>"></td>
@@ -807,6 +660,8 @@ renderHeader('Simplex - Offerte');
         <div class="col-md-4"><label class="form-label">Sconto %</label><input type="number" min="0" max="100" step="0.01" class="form-control" id="sconto_percentuale" name="sconto_percentuale" required value="<?= htmlspecialchars($formData['sconto_percentuale']??'') ?>"></div>
         <div class="col-md-4"><label class="form-label">Totale</label><input type="text" class="form-control" id="momenti_totale" readonly value="€ 0,00"></div>
     </div>
+    <input type="hidden" name="momenti_versione" value="<?= htmlspecialchars($momentiVersione) ?>">
+    <input type="hidden" name="momenti_presenti" value="1">
     <button type="button" class="btn btn-sm btn-outline-primary mt-3" id="btn-aggiungi-momento-offerta">+ Aggiungi momento</button>
 </div>
 <div class="col-12 d-flex gap-2"><button class="btn btn-primary" type="submit">Salva</button><a class="btn btn-outline-secondary" href="offerte.php">Annulla</a></div>
@@ -1096,13 +951,9 @@ function aggiornaCalcoloMomento(tr){
     let giorni=0;
     let ore=0;
     if(Number.isFinite(valore)&&valore>0&&Number.isFinite(costo)&&costo>0){
-        giorni=Math.floor(costo/valore);
-        const costoResiduo=costo-(giorni*valore);
-        ore=Math.ceil((costoResiduo/valore)*8);
-        if(ore>=8){
-            giorni+=Math.floor(ore/8);
-            ore=ore%8;
-        }
+        const oreTotali=Math.ceil(Math.round(costo*100)*8/Math.round(valore*100));
+        giorni=Math.floor(oreTotali/8);
+        ore=oreTotali%8;
     }
     giorniInput.value=giorni.toString();
     oreInput.value=ore.toString();
@@ -1137,7 +988,7 @@ if(tabellaMomentiOfferta&&btnAggiungiMomentoOfferta){
     });
     btnAggiungiMomentoOfferta.addEventListener('click',()=>{
         const tr=document.createElement('tr');
-        tr.innerHTML='<td><input type=\"text\" class=\"form-control js-offer-date\" name=\"momento_data_momento[]\" placeholder=\"gg/mm/aaaa\"></td><td><input class=\"form-control\" name=\"momento_tipologia[]\" list=\"tipologie-momento\" maxlength=\"120\" placeholder=\"Seleziona o scrivi una tipologia\"></td><td><input type=\"number\" min=\"0\" step=\"0.01\" class=\"form-control momento-costo\" name=\"momento_costo_totale[]\"></td><td><input type=\"number\" min=\"0\" step=\"0.01\" class=\"form-control momento-valore\" name=\"momento_valore_giornaliero_uomo[]\"></td><td><input type=\"number\" min=\"0\" step=\"1\" class=\"form-control momento-giorni\" name=\"momento_giorni[]\" value=\"0\" readonly></td><td><input type=\"number\" min=\"0\" step=\"1\" class=\"form-control momento-ore\" name=\"momento_ore[]\" value=\"0\" readonly></td><td><button type=\"button\" class=\"btn btn-sm btn-outline-danger btn-rimuovi-momento\">✕</button></td>';
+        tr.innerHTML='<td><input type="hidden" name="momento_id[]" value=""><input type=\"text\" class=\"form-control js-offer-date\" name=\"momento_data_momento[]\" placeholder=\"gg/mm/aaaa\"></td><td><input class=\"form-control\" name=\"momento_tipologia[]\" list=\"tipologie-momento\" maxlength=\"120\" placeholder=\"Seleziona o scrivi una tipologia\"></td><td><input type=\"number\" min=\"0\" step=\"0.01\" class=\"form-control momento-costo\" name=\"momento_costo_totale[]\"></td><td><input type=\"number\" min=\"0\" step=\"0.01\" class=\"form-control momento-valore\" name=\"momento_valore_giornaliero_uomo[]\"></td><td><input type=\"number\" min=\"0\" step=\"1\" class=\"form-control momento-giorni\" name=\"momento_giorni[]\" value=\"0\" readonly></td><td><input type=\"number\" min=\"0\" step=\"1\" class=\"form-control momento-ore\" name=\"momento_ore[]\" value=\"0\" readonly></td><td><button type=\"button\" class=\"btn btn-sm btn-outline-danger btn-rimuovi-momento\">✕</button></td>';
         tabellaMomentiOfferta.appendChild(tr);
         initOfferDatepickers(tr);
         aggiornaCalcoloMomento(tr);

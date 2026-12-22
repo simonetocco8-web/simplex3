@@ -2,12 +2,15 @@
 
 Run: python3 tests/company_roles_smoke.py
 Requires simplex3-web/simplex3-db running and an empty utenti table.
+The offline address editor check uses Python Playwright and system Chromium.
 Creates temporary users/companies and deletes only those fixtures at the end.
 """
 import http.cookiejar
+import importlib.util
 import json
 import re
 import secrets
+import shutil
 import subprocess
 import unittest
 import urllib.parse
@@ -19,6 +22,7 @@ class Form(HTMLParser):
     def __init__(self, body):
         super().__init__()
         self.selects = {}
+        self.checkboxes = {}
         self.current = None
         self.feed(body)
 
@@ -29,6 +33,9 @@ class Form(HTMLParser):
             self.selects[self.current] = {}
         elif tag == 'option' and self.current:
             self.selects[self.current][attrs.get('value', '')] = 'selected' in attrs
+        elif tag == 'input' and attrs.get('type') == 'checkbox':
+            group = self.checkboxes.setdefault(attrs.get('name'), {})
+            group[attrs.get('value')] = 'checked' in attrs
 
     def handle_endtag(self, tag):
         if tag == 'select':
@@ -92,7 +99,11 @@ class CompanyRolesSmoke(unittest.TestCase):
     def cleanup(cls):
         company_ids = f"SELECT id FROM aziende WHERE ragione_sociale LIKE '{cls.prefix}%'"
         offer_ids = f"SELECT id FROM offerte WHERE azienda_id IN ({company_ids})"
-        cls.sql(f"DELETE FROM fatture WHERE commessa_id IN (SELECT id FROM commesse WHERE offerta_id IN ({offer_ids}))")
+        # Older installations may lack the cascading foreign keys.
+        job_ids = f"SELECT id FROM commesse WHERE offerta_id IN ({offer_ids})"
+        cls.sql(f"DELETE FROM pagamenti WHERE fattura_id IN (SELECT id FROM fatture WHERE commessa_id IN ({job_ids}))")
+        cls.sql(f"DELETE FROM fatture WHERE commessa_id IN ({job_ids})")
+        cls.sql(f"DELETE FROM commessa_momenti_lavorazione WHERE commessa_id IN ({job_ids})")
         cls.sql(f"DELETE FROM commesse WHERE offerta_id IN ({offer_ids})")
         cls.sql(f"DELETE FROM offerte WHERE azienda_id IN ({company_ids})")
         cls.sql(f"DELETE FROM aziende WHERE ragione_sociale LIKE '{cls.prefix}%'")
@@ -132,6 +143,173 @@ class CompanyRolesSmoke(unittest.TestCase):
         listing = self.request('aziende.php')
         self.assertIn('Filtri Aziende', listing)
         self.assertIn('Elenco Aziende', listing)
+
+    def test_company_types(self):
+        create = 'aziende.php?action=new'
+        name = 'tipologia_azienda[]'
+        body = self.request(create)
+        self.assertIn('Puoi scegliere più tipologie', body)
+        self.assertEqual(set(Form(body).checkboxes[name]), {'Promotore', 'Fornitore', 'Partner', 'Cliente'})
+        data = self.company_data()
+        data[name] = ['Cliente', 'Fornitore']
+        self.assertIn('Seleziona almeno una Tipologia', self.request(create, {**data, name: []}))
+        self.assertIn('tipologie selezionate non sono valide', self.request(create, {**data, name: ['Altro']}))
+        invalid = self.request(create, dict(data, categoria='Altro'))
+        company_id = self.save_company(data)['id']
+        for page in [invalid, self.request(f'aziende.php?edit={company_id}')]:
+            states = Form(page).checkboxes[name]
+            self.assertEqual({value for value in states if states[value]}, set(data[name]))
+        for value in ('Cliente', 'Fornitore', 'Partner'):
+            listing = self.request('aziende.php?' + urllib.parse.urlencode({
+                'f_tipologia_azienda': value, 'f_partita_iva': data['partita_iva'],
+            }))
+            self.assertEqual(data['ragione_sociale'] in listing, value in data[name])
+
+    @unittest.skipUnless(importlib.util.find_spec('playwright') and shutil.which('chromium'),
+                         'The address editor test requires Playwright and Chromium')
+    def test_company_address_editor(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as runtime:
+            browser = runtime.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page(viewport={'width': 390, 'height': 850})
+            page.set_default_timeout(10000)
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            # Use the actual authenticated HTML and inline JS, with offline fixtures
+            # for the two external dependencies (Bootstrap events and municipalities).
+            page.route('**/*', lambda route: route.fulfill(content_type='text/html', body=body)
+                       if route.request.resource_type == 'document' else route.abort())
+            page.add_init_script("""
+                window.fetch = async () => ({ok:true, json:async () => [
+                    {regione:'Lazio', sigla:'RM', nome:'Roma'},
+                    {regione:'Lombardia', sigla:'MI', nome:'Milano'}
+                ]});
+                const hide = () => document.querySelector('#modalSede').dispatchEvent(new Event('hidden.bs.modal'));
+                window.bootstrap = {Modal:{getInstance: () => ({hide})}};
+                document.addEventListener('click', e => {
+                    if (e.target.matches('[data-bs-target="#modalSede"]')) {
+                        document.querySelector('#modalSede').dispatchEvent(
+                            Object.assign(new Event('show.bs.modal'), {relatedTarget:e.target}));
+                    }
+                    if (e.target.matches('#modalSede [data-bs-dismiss]')) hide();
+                });
+            """)
+            body = self.request('aziende.php?action=new')
+            page.goto('http://simplex.test/new')
+            self.assertEqual(page.locator('#tipologia_azienda input:invalid').count(), 1)
+            page.locator('#tipologia_azienda label').filter(has_text='Cliente').click()
+            self.assertEqual(page.locator('#tipologia_azienda input:invalid').count(), 0)
+            page.locator('input[value="Fornitore"]').press('Space')
+            add = page.locator('[data-bs-target="#modalSede"]:not([data-index])')
+            edit = page.locator('#sedi-table-body button').filter(has_text='Modifica')
+            save = page.locator('#salva-sede')
+            for kind, city, cap, region, province in [
+                ('Legale', 'Roma', '00100', 'Lazio', 'RM'),
+                ('Operativa', 'Milano', '20100', 'Lombardia', 'MI'),
+            ]:
+                add.click()
+                self.assertEqual(page.input_value('#sede_via'), '')
+                page.select_option('#sede_tipo', kind)
+                page.fill('#sede_via', 'Via ' + city)
+                page.fill('#sede_numero_civico', '1')
+                page.fill('#sede_cap', cap)
+                page.select_option('#sede_regione', region)
+                page.select_option('#sede_provincia', province)
+                page.select_option('#sede_comune', city)
+                save.click()
+            edit.nth(1).click()
+            self.assertEqual(page.inner_text('#modalSedeLabel'), 'Modifica sede')
+            self.assertEqual(save.inner_text(), 'Salva modifiche')
+            page.fill('#sede_via', 'Via Nuova')
+            save.click()
+            edit.first.click()
+            page.fill('#sede_via', 'Da annullare')
+            page.locator('#modalSede button').filter(has_text='Annulla').click()
+            add.click()
+            self.assertEqual(page.input_value('#sede_via'), '')
+            page.locator('#modalSede button.btn-close').click()
+            data = self.company_data()
+            form = page.locator('#tipologia_azienda')
+            for key in data:
+                if key.startswith('sede_') or key == 'tipologia_azienda[]':
+                    data[key] = form.evaluate('(group, key) => new FormData(group.form).getAll(key)', key)
+            self.assertEqual(data['sede_via[]'], ['Via Roma', 'Via Nuova'])
+            self.assertEqual(set(data['tipologia_azienda[]']), {'Cliente', 'Fornitore'})
+            row = self.save_company(data)
+            body = self.request(f"aziende.php?edit={row['id']}")
+            page.goto('http://simplex.test/edit')
+            self.assertEqual(edit.count(), 2)
+            self.assertEqual(page.locator('#tipologia_azienda input:checked').count(), 2)
+            edit.nth(1).click()
+            for field in ('tipo', 'via', 'numero_civico', 'cap', 'regione', 'provincia', 'comune'):
+                self.assertEqual(page.input_value('#sede_' + field), data[f'sede_{field}[]'][1])
+            page.fill('#sede_numero_civico', '2')
+            save.click()
+            numbers = page.locator('[name="sede_numero_civico[]"]')
+            self.assertEqual(numbers.count(), 2)
+            self.assertEqual(numbers.last.input_value(), '2')
+            self.assertFalse(errors)
+            browser.close()
+
+    def test_company_documents(self):
+        company_id = self.save_company(self.company_data())['id']
+        view = f'aziende.php?view={company_id}'
+        other = self.save_company(self.company_data())['id']
+        labels = ['Amministrazione', 'Commerciale', 'Produzione']
+        form = Form(self.request(view)).selects
+        self.assertEqual(set(form['etichetta']), {'', *labels})
+        self.assertEqual(set(form['etichetta_file']), {'', 'senza', *labels})
+
+        # The web container owns the uploads. Remove only files containing this test's nonce.
+        self.addCleanup(subprocess.run, [
+            'docker', 'exec', 'simplex3-web', 'php', '-r',
+            '$dir = "/app/uploads/aziende/" . (int)$argv[1]; '
+            'foreach (glob("$dir/file_*.txt") as $file) { '
+            'if (file_get_contents($file) === $argv[2]) unlink($file); } '
+            'if (is_dir($dir) && count(scandir($dir)) === 2) rmdir($dir);',
+            str(company_id), self.prefix,
+        ], check=True)
+
+        def upload(label):
+            boundary = secrets.token_hex(18)
+            fields = {'azione': 'upload_file', 'id': company_id, 'etichetta': label}
+            parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                     for k, v in fields.items()]
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="allegato"; '
+                         f'filename="{label or "storico"}.txt"\r\nContent-Type: text/plain\r\n\r\n'
+                         f'{self.prefix}\r\n--{boundary}--\r\n')
+            req = urllib.request.Request('http://127.0.0.1:8000/' + view + '&etichetta_file=Commerciale',
+                                         ''.join(parts).encode(), {'Content-Type': 'multipart/form-data; boundary=' + boundary})
+            with self.client.open(req, timeout=20) as response:
+                return response.read().decode()
+
+        self.assertIn('Etichetta non valida', upload('Sconosciuta'))
+        for label in ['', *labels]:
+            result = upload(label)
+            self.assertIn('File caricato correttamente', result)
+            self.assertNotIn('Amministrazione.txt', result)
+        self.assertIn('Commerciale.txt', result)
+        self.assertNotIn('Produzione.txt', result)
+        counts = self.sql(f'SELECT COUNT(*), SUM(etichetta IS NULL) FROM aziende_file WHERE azienda_id={company_id}')
+        self.assertEqual(counts, '4\t1')
+        listing = self.request(view)
+        for label in ['senza', *labels]:
+            filename = ('storico' if label == 'senza' else label) + '.txt'
+            self.assertIn(filename, listing)
+            body = self.request(view + '&etichetta_file=' + label)
+            self.assertIn(filename, body)
+            self.assertEqual(body.count('>Scarica</a>'), 1)
+            self.assertIn('>Visualizza</a>', body)
+            self.assertIn('>' + ('Senza etichetta' if label == 'senza' else label) + '</span>', body)
+            if label == 'senza':
+                for mode in ('view', 'download'):
+                    link = re.search(r'download_azienda_file\.php\?id=\d+&mode=' + mode, body)
+                    self.assertIsNotNone(link)
+                    self.assertEqual(self.request(link.group()), self.prefix)
+        empty = self.request(f'aziende.php?view={other}&etichetta_file=Commerciale')
+        self.assertIn('Nessun documento per questa etichetta', empty)
+        self.assertNotIn('Commerciale.txt', empty)
 
     def test_role_selection(self):
         form = Form(self.request('aziende.php?action=new')).selects
@@ -227,6 +405,7 @@ class CompanyRolesSmoke(unittest.TestCase):
             'stato': 'In Elaborazione', 'rco_utente_id': self.users['admin'],
             'data_offerta': '2026-10-23', 'validita_giorni': '30', 'data_scadenza': '',
             'modalita_pagamento': 'Bonifico Bancario f.m.v.f', 'sconto_percentuale': '0',
+            'momenti_presenti': '1', 'momento_id[]': [''],
             'momento_data_momento[]': ['2026-11-01'],
             'momento_tipologia[]': ['Verifica personalizzata'],
             'momento_valore_giornaliero_uomo[]': ['100'], 'momento_costo_totale[]': ['200'],
@@ -320,8 +499,9 @@ class CompanyRolesSmoke(unittest.TestCase):
         self.assertIn('Filtri Offerte', listing)
         for label in ('Modifica', 'Lavorazioni', 'Elimina'):
             self.assertRegex(listing, 'aria-label="' + label + '"><svg')
-        # Awarding an existing offer must copy the custom typology into its job.
+        # Awarding an existing offer must keep the same activity in its job.
         offer.update(id=str(row['id']), stato='Aggiudicata')
+        offer['momento_id[]'] = [self.sql(f"SELECT id FROM offerta_momenti_lavorazione WHERE offerta_id={row['id']}")]
         self.assertIn('Offerta aggiornata correttamente', self.request('offerte.php?edit=' + str(row['id']), offer))
         self.assertEqual(self.sql("SELECT m.tipologia FROM commessa_momenti_lavorazione m "
                                   "JOIN commesse c ON c.id=m.commessa_id "
@@ -363,14 +543,184 @@ class CompanyRolesSmoke(unittest.TestCase):
         self.assertIn('value="Approvata e Inviata" selected', edit)
         self.assertEqual(self.sql(f'SELECT stato FROM offerte WHERE id={offer_id}'), 'Approvata e Inviata')
         offer.update(id=offer_id, stato='Aggiudicata')
+        offer['momento_id[]'] = [self.sql(f"SELECT id FROM offerta_momenti_lavorazione WHERE offerta_id={offer_id}")]
         self.assertIn('Offerta aggiornata correttamente', self.request('offerte.php?edit=' + offer_id, offer))
         self.assertEqual(self.sql(f'SELECT responsabile_area_utente_id IS NULL FROM offerte WHERE id={offer_id}'), '1')
         self.assertNotIn('name="responsabile_area_utente_id"', self.request('offerte.php?edit=' + offer_id))
+
+    def create_sync_offer(self, count=1):
+        _, company = self.quick_company()
+        data = self.offer_data(company['id'])
+        data['momento_costo_totale[]'] = ['250']
+        for field in data:
+            if field.startswith('momento_'):
+                data[field] *= count
+        self.assertIn('Offerta creata correttamente', self.request('offerte.php?action=new', data))
+        # Check links and initial actuals before ever opening the job.
+        rows = self.sql("SELECT c.offerta_id,c.id,o.id,m.id FROM commesse c "
+                        "JOIN offerte f ON f.id=c.offerta_id "
+                        "JOIN offerta_momenti_lavorazione o ON o.offerta_id=f.id "
+                        "JOIN commessa_momenti_lavorazione m ON m.commessa_id=c.id AND m.offerta_momento_id=o.id "
+                        "JOIN commessa_momenti_consuntivo a ON a.momento_id=m.id "
+                        f"WHERE f.azienda_id={company['id']} AND m.attivo=1 AND a.costo_totale=250 ORDER BY o.id")
+        pairs = [row.split('\t') for row in rows.splitlines()]
+        self.assertEqual(len(pairs), count)
+        data['id'] = pairs[0][0]
+        data['momento_id[]'] = [row[2] for row in pairs]
+        return data, pairs[0][1], [row[3] for row in pairs]
+
+    def test_offer_legacy_payment_and_unambiguous_link(self):
+        data, job, [moment] = self.create_sync_offer()
+        offer = data['id']
+        self.sql(f"UPDATE offerte SET modalita_pagamento='rimessa diretta' WHERE id={offer};"
+                 f"UPDATE commessa_momenti_lavorazione SET offerta_momento_id=NULL WHERE id={moment}")
+        edit = 'offerte.php?edit=' + offer
+        for page in ('offerte.php?action=new', edit):
+            body = self.request(page)
+            self.assertEqual(body.count('value="Rimessa Diretta"'), 1)
+            self.assertNotIn('value="rimessa diretta"', body)
+        self.assertTrue(Form(body).selects['modalita_pagamento']['Rimessa Diretta'])
+        data['momenti_versione'] = re.search(r'name="momenti_versione" value="([^"]+)"', body).group(1)
+        data['modalita_pagamento'] = 'rimessa diretta'
+        data['momento_costo_totale[]'] = ['320']
+        self.assertIn('Offerta aggiornata correttamente', self.request(edit, data))
+        data['momento_costo_totale[]'] = ['360']
+        self.assertIn('Preventivo modificato da un altro utente', self.request(edit, data))
+        self.assertEqual(self.sql(f"SELECT modalita_pagamento FROM offerte WHERE id={offer}"), 'Rimessa Diretta')
+        self.assertEqual(self.sql("SELECT offerta_momento_id FROM commessa_momenti_lavorazione "
+                                  f"WHERE commessa_id={job} AND id={moment} AND costo_totale=320"),
+                         data['momento_id[]'][0])
+
+    def test_offer_sync_identical_rows_actuals_and_completion(self):
+        data, job, (first, second) = self.create_sync_offer(2)
+        edit = 'offerte.php?edit=' + data['id']
+        detail = 'commesse.php?edit=' + job
+        token = re.search(r'name="csrf_token" value="([^"]+)"', self.request(detail)).group(1)
+        actual = dict(id=first, data_momento='2026-11-03', tipologia='Consuntivo conservato',
+                      valore_giornaliero_uomo=100, costo_totale=180, giorni=1, ore=6, numero_incontri=3)
+        self.assertIn('Momenti a consuntivo salvati correttamente.',
+                      self.request(detail, self.consuntivo_payload(job, token, [actual])))
+        actuals = f"SELECT * FROM commessa_momenti_consuntivo WHERE momento_id IN ({first},{second}) ORDER BY momento_id"
+        baseline = self.sql(actuals)
+        first_source, removed_source = data['momento_id[]']
+        data['momento_id[]'] = [first_source, '']
+        data['momento_data_momento[]'] = ['2026-12-01', '2026-12-02']
+        data['momento_tipologia[]'] = ['Rettifica', 'Nuova']
+        data['momento_costo_totale[]'] = ['300', '150']
+        data['momento_valore_giornaliero_uomo[]'] = ['200', '100']
+        self.assertIn('Offerta aggiornata correttamente', self.request(edit, data))
+        active = ("SELECT m.id,m.offerta_momento_id,m.tipologia,m.data_momento,m.costo_totale,"
+                  "m.valore_giornaliero_uomo,m.giorni,m.ore,a.costo_totale FROM commessa_momenti_lavorazione m "
+                  "LEFT JOIN commessa_momenti_consuntivo a ON a.momento_id=m.id "
+                  f"WHERE m.commessa_id={job} AND m.attivo=1 ORDER BY m.id")
+        saved = self.sql(active)
+        original, added = [row.split('\t') for row in saved.splitlines()]
+        self.assertEqual(original, [first, first_source, 'Rettifica', '2026-12-01', '300.00', '200.00', '1.00', '4.00', '180.00'])
+        self.assertNotEqual(added[0], second)
+        self.assertNotIn(added[1], (first_source, removed_source, 'NULL'))
+        self.assertEqual(added[2:], ['Nuova', '2026-12-02', '150.00', '100.00', '1.00', '4.00', '150.00'])
+        self.assertEqual(self.sql(actuals), baseline)
+        data['momento_id[]'][1] = added[1]
+        self.assertIn('Offerta aggiornata correttamente', self.request(edit, data))
+        for _ in range(2):
+            body = self.request(detail)
+            self.assertIn('€ 450,00', body)
+            self.assertIn(f'data-storico-id="{second}"', body)
+            self.assertNotIn(f'name="consuntivi[{second}]', body)
+        self.assertEqual(self.sql(active), saved)
+        self.assertEqual(self.sql(actuals), baseline)
+        self.assertEqual(self.sql(f"SELECT COUNT(*) FROM commessa_momenti_lavorazione WHERE commessa_id={job}"), '3')
+        stale = self.consuntivo_payload(job, token, [dict(actual, id=second)])
+        self.assertIn('non appartiene a questa commessa', self.request(detail, stale))
+        self.assertEqual(self.sql(actuals), baseline)
+        self.request(detail, dict(azione='complete_momento', id=job, csrf_token=token, momento_id=second))
+        self.request(detail, dict(azione='complete_commessa', id=job, csrf_token=token))
+        self.assertEqual(self.sql(f"SELECT attivo,completato FROM commessa_momenti_lavorazione WHERE id={second}"), '0\t0')
+        documents = f"SELECT righe_json FROM proforme WHERE commessa_id={job} AND importo=450"
+        issued = self.sql(documents)
+        self.assertEqual([str(line['id']) for line in json.loads(issued)], [first, added[0]])
+        data['momento_costo_totale[]'][0] = '310'
+        self.assertIn('Offerta aggiornata correttamente', self.request(edit, data))
+        self.assertEqual(self.sql(f"SELECT stato FROM commesse WHERE id={job}"), 'Completato')
+        self.assertEqual(self.sql(documents), issued)
+
+    def test_offer_remove_last_moment_with_paid_invoice(self):
+        data, job, [moment] = self.create_sync_offer()
+        self.request('commesse.php?edit=' + job)
+        self.sql(f"UPDATE commessa_momenti_lavorazione SET completato=1,completato_il=NOW() WHERE id={moment};"
+                 "INSERT INTO fatture (commessa_id,momento_id,numero,anno_riferimento,importo,pagata) "
+                 f"VALUES ({job},{moment},'paid-{job}',2026,250,1);"
+                 "INSERT INTO pagamenti (fattura_id,data_pagamento,modalita_pagamento) VALUES (LAST_INSERT_ID(),'2026-11-05','Bonifico')")
+        history = ("SELECT m.completato,m.completato_il,a.*,f.*,p.* FROM commessa_momenti_lavorazione m "
+                   "JOIN commessa_momenti_consuntivo a ON a.momento_id=m.id "
+                   "JOIN fatture f ON f.momento_id=m.id JOIN pagamenti p ON p.fattura_id=f.id "
+                   f"WHERE m.id={moment}")
+        snapshot = self.sql(history)
+        self.assertTrue(snapshot)
+        empty = {k: v for k, v in data.items() if not k.startswith('momento_')}
+        edit = 'offerte.php?edit=' + data['id']
+        empty.pop('momenti_presenti')
+        self.assertNotIn('Offerta aggiornata correttamente', self.request(edit, empty))
+        self.assertEqual(self.sql(f"SELECT attivo FROM commessa_momenti_lavorazione WHERE id={moment}"), '1')
+        empty['momenti_presenti'] = '1'
+        self.assertIn('Offerta aggiornata correttamente', self.request(edit, empty))
+        history_page = self.request('commesse.php?edit=' + job)
+        self.assertIn(f'data-storico-id="{moment}"', history_page)
+        self.assertIn(f'Fattura paid-{job}', history_page)
+        self.assertEqual(self.sql(f"SELECT COUNT(*) FROM offerta_momenti_lavorazione WHERE offerta_id={data['id']}"), '0')
+        self.assertEqual(self.sql(f"SELECT SUM(attivo) FROM commessa_momenti_lavorazione WHERE commessa_id={job}"), '0')
+        self.assertEqual(self.sql(history), snapshot)
+
+    def test_offer_sync_invalid_ids_and_ambiguous_history(self):
+        data, job, moments = self.create_sync_offer(2)
+        other, _, _ = self.create_sync_offer()
+        edit = 'offerte.php?edit=' + data['id']
+        data.update(note='Do not save')
+        ids = data['momento_id[]']
+        invalid = self.request(edit, dict(data, data_offerta='2026-02-30'))
+        self.assertEqual(re.findall(r'name="momento_id\[\]" value="(\d+)"', invalid), ids)
+        for forged in ([ids[0], ids[0]], [ids[0], other['momento_id[]'][0]]):
+            body = self.request(edit, {**data, 'momento_id[]': forged})
+            self.assertIn('Identificativo momento non valido', body)
+        self.assertNotIn('Offerta aggiornata correttamente', self.request(edit, {**data, 'momento_id[]': ids[:1]}))
+        self.sql(f"UPDATE commessa_momenti_lavorazione SET offerta_momento_id=NULL WHERE commessa_id={job}")
+        data['momento_costo_totale[]'][0] = '300'
+        page = self.request(edit, data)
+        self.assertIn('Collegamento momenti ambiguo', page)
+        self.assertIn(f"offerta #{data['id']}, commessa #{job}", page)
+        self.assertIn('momenti commessa ' + ', '.join(moments), page)
+        self.assertIn('momenti offerta ' + ', '.join(ids), page)
+        self.assertEqual(self.sql(f"SELECT note IS NULL FROM offerte WHERE id={data['id']}"), '1')
+        self.assertEqual(self.sql(f"SELECT id FROM offerta_momenti_lavorazione WHERE offerta_id={data['id']} "
+                                  "AND costo_totale=250 ORDER BY id").splitlines(), ids)
+        self.assertEqual(self.sql(f"SELECT id FROM commessa_momenti_lavorazione WHERE commessa_id={job} "
+                                  "AND offerta_momento_id IS NULL ORDER BY id").splitlines(), moments)
+
+    def test_offer_sync_rollback_on_database_error(self):
+        data, job, [moment] = self.create_sync_offer()
+        offer = data['id']
+        snapshot = (f"SELECT * FROM offerte WHERE id={offer};"
+                    f"SELECT * FROM offerta_momenti_lavorazione WHERE offerta_id={offer};"
+                    f"SELECT * FROM commessa_momenti_lavorazione WHERE commessa_id={job}")
+        before = self.sql(snapshot)
+        data['momento_costo_totale[]'] = ['330']
+        data['note'] = 'Roll back this change'
+        # Fail late, after writing the offer, only on the dedicated test row.
+        trigger = self.prefix + 'sync_failure'
+        try:
+            self.sql(f"DELIMITER //\nCREATE TRIGGER {trigger} BEFORE UPDATE ON commessa_momenti_lavorazione "
+                     f"FOR EACH ROW BEGIN IF OLD.id={moment} THEN SIGNAL SQLSTATE '45000' "
+                     "SET MESSAGE_TEXT='sync test'; END IF; END//\nDELIMITER ;")
+            self.assertIn('Salvataggio annullato', self.request('offerte.php?edit=' + offer, data))
+            self.assertEqual(self.sql(snapshot), before)
+        finally:
+            self.sql(f"DROP TRIGGER IF EXISTS {trigger}")
 
     def test_dashboard_assignment_total_and_notes(self):
         _, company = self.quick_company()
         offer = self.offer_data(company['id'])
         offer.update(stato='Aggiudicata', sconto_percentuale='10', note='Nota <b>riservata</b> & dettagli')
+        offer['momento_id[]'] = ['', '']
         offer['momento_data_momento[]'] = ['2026-11-01', '2026-11-02']
         offer['momento_tipologia[]'] = ['Apertura', 'Verifica']
         offer['momento_valore_giornaliero_uomo[]'] = ['100', '50']
@@ -390,10 +740,9 @@ class CompanyRolesSmoke(unittest.TestCase):
             self.assertIn('€ 225,00', table)
             self.assertIn('data-note="Nota &lt;b&gt;riservata&lt;/b&gt; &amp; dettagli"', table)
             self.assertIn('aria-label="Visualizza note offerta"', table)
-            form = Form(body).selects
-            self.assertEqual(set(form['consulente_utente_id']), {'', self.users['consulente'], self.users['misto']})
             # Bootstrap's modal event must populate the hidden job ID and render notes as text.
-            script = re.findall(r'<script>(.*?)</script>', body, re.S)[-1]
+            script = '\n'.join(part for part in re.findall(r'<script>(.*?)</script>', body, re.S)
+                               if 'modalAssegnaConsulente' in part or 'modalNoteOfferta' in part)
             node_test = r"""
 const assert=require('node:assert/strict');
 const elements={};
@@ -403,12 +752,18 @@ elements.modalAssegnaConsulente.events['show.bs.modal']({relatedTarget:{dataset:
 assert.equal(elements.commessaIdModal.value,'123');
 assert.equal(elements.protocolloCommessaModal.textContent,'42/2026');
 assert.equal(elements.consulenteIncaricatoModal.value,'');
+elements.noteAssegnazioneModal.value='Nota per la prima commessa';
+elements.modalAssegnaConsulente.events['show.bs.modal']({relatedTarget:{dataset:{commessaId:'456',commessaProtocollo:'43/2026'}}});
+assert.equal(elements.commessaIdModal.value,'456');
+assert.equal(elements.noteAssegnazioneModal.value,'');
 elements.modalNoteOfferta.events['show.bs.modal']({relatedTarget:{dataset:{note:'<b>Nota</b>'}}});
 assert.equal(elements.testoNoteOfferta.textContent,'<b>Nota</b>');
 """.replace('SCRIPT', json.dumps(script))
             subprocess.run(['node', '-e', node_test], check=True)
-            token = re.search(r'name="csrf_token" value="([^"]+)"', body).group(1)
+            token = self.assignment_token(body)
+            instructions = 'Sopralluogo <b>riservato</b>\nContattare il cliente'
             payload = {'azione': 'assegna_consulente', 'commessa_id': job_id,
+                       'note_assegnazione': instructions,
                        'consulente_utente_id': self.users['consulente'], 'csrf_token': token}
             invalid = dict(payload, consulente_utente_id=self.users['tecnico'])
             self.assertIn('Seleziona un consulente valido.', self.request('bacheca.php', invalid))
@@ -426,18 +781,30 @@ assert.equal(elements.testoNoteOfferta.textContent,'<b>Nota</b>');
             assigned = self.request('bacheca.php', payload)
             self.assertIn('Consulente incaricato aggiornato correttamente.', assigned)
             self.assertNotIn('data-commessa-id="' + job_id + '"', assigned)
-            self.assertEqual(self.sql(f'SELECT consulente_utente_id FROM commesse WHERE id={job_id}'), self.users['consulente'])
-            expected_name = 'consulente ' + self.prefix
-            self.assertEqual(self.sql(f'SELECT consulente_nome FROM commesse WHERE id={job_id}'), expected_name)
-            self.assertEqual(self.sql(f'SELECT consulente_incaricato FROM offerte WHERE id={offer_id}'), expected_name)
+            self.assert_assignment(job_id, 'consulente', instructions, offer['note'])
             # Repeated submissions cannot overwrite an existing assignment.
-            self.assertIn('Commessa aggiudicata non trovata.', self.request('bacheca.php', dict(payload, consulente_utente_id=self.users['misto'])))
-            self.assertEqual(self.sql(f'SELECT consulente_utente_id FROM commesse WHERE id={job_id}'), self.users['consulente'])
+            duplicate = dict(payload, consulente_utente_id=self.users['misto'], note_assegnazione='Sovrascrivi')
+            self.assertIn('Commessa aggiudicata non trovata.', self.request('bacheca.php', duplicate))
+            self.assert_assignment(job_id, 'consulente', instructions, offer['note'])
+            detail = 'commesse.php?edit=' + job_id
+            escaped = 'Sopralluogo &lt;b&gt;riservato&lt;/b&gt;\nContattare il cliente'
+            self.assertIn(escaped, self.request(detail))
+            offer['id'] = offer_id
+            offer['momento_id[]'] = self.sql(
+                f'SELECT id FROM offerta_momenti_lavorazione WHERE offerta_id={offer_id} ORDER BY id'
+            ).splitlines()
+            self.assertIn('Offerta aggiornata correttamente', self.request('offerte.php?edit=' + offer_id, offer))
+            self.assert_assignment(job_id, 'consulente', instructions, offer['note'])
             self.login_as('consulente')
             own_dashboard = self.request('bacheca.php')
             self.assertIn('Commesse assegnate al tuo account', own_dashboard)
             self.assertIn(company['ragione_sociale'], own_dashboard)
             self.assertNotIn('Commesse da Assegnare', own_dashboard)
+            page = self.request(detail)
+            self.assertIn(escaped, page)
+            self.assertNotIn(instructions, page)
+            self.login_as('misto')
+            self.assertNotIn('Sopralluogo', self.request(detail))
             with self.assertRaises(urllib.error.HTTPError) as error:
                 self.request('bacheca.php', payload)
             self.assertEqual(error.exception.code, 403)
@@ -460,6 +827,7 @@ assert.equal(elements.testoNoteOfferta.textContent,'<b>Nota</b>');
     def create_consuntivo_job(self):
         _, company = self.quick_company()
         offer = self.offer_data(company['id'])
+        offer['momento_id[]'] = ['', '']
         offer['momento_data_momento[]'] = ['2026-11-01', '2026-11-02']
         offer['momento_tipologia[]'] = ['Apertura', 'Verifica personalizzata']
         offer['momento_valore_giornaliero_uomo[]'] = ['100', '50']
@@ -928,7 +1296,102 @@ new Function('document', SCRIPT)(document);
             self.assertEqual(int(after['carico']), int(before['carico']) - 1)
             self.assertEqual(int(after['gestite']), int(before['gestite']) - 1)
         finally:
+            self.sql(f"DELETE FROM commessa_momenti_lavorazione WHERE commessa_id={job_id}")
             self.sql(f'DELETE FROM commesse WHERE id={job_id}')
+
+    def assert_assignment(self, job_id, suffix, instructions, offer_notes):
+        name = suffix + ' ' + self.prefix
+        row = self.sql('SELECT JSON_ARRAY(c.consulente_utente_id,c.consulente_nome,c.consulente_codice,'
+                       'c.note_assegnazione,o.consulente_incaricato,o.note) FROM commesse c '
+                       f'JOIN offerte o ON c.offerta_id=o.id WHERE c.id={job_id}')
+        self.assertEqual(json.loads(row), [int(self.users[suffix]), name, name[:2], instructions, name, offer_notes])
+
+    def assignment_token(self, body):
+        # A job can also have distinct CSRF tokens for completion and actual costs.
+        self.assertIn('id="modalAssegnaConsulente"', body)
+        modal = body.split('id="modalAssegnaConsulente"', 1)[1].split('</form>', 1)[0]
+        self.assertEqual(set(Form(modal).selects['consulente_utente_id']),
+                         {'', self.users['consulente'], self.users['misto']})
+        self.assertIn('name="note_assegnazione"', modal)
+        self.assertIn('Inserisci eventuali indicazioni per il consulente', modal)
+        return re.search(r'name="csrf_token" value="([^"]+)"', modal).group(1)
+
+    def test_assignment_from_job_detail(self):
+        import urllib.error
+        _, company = self.quick_company()
+        offer = self.offer_data(company['id'])
+        offer.update(stato='Aggiudicata', note='Solo offerta')
+        self.assertIn('Offerta creata correttamente', self.request('offerte.php?action=new', offer))
+        offer_id = self.sql(f"SELECT id FROM offerte WHERE azienda_id={company['id']}")
+        job_id = self.sql(f'SELECT id FROM commesse WHERE offerta_id={offer_id}')
+        detail = 'commesse.php?edit=' + job_id
+        # Enter directly, before opening the dashboard in this session.
+        self.login_as('admin')
+        body = self.request(detail)
+        self.assertIn('Non assegnato', body)
+        self.assertIn('data-bs-target="#modalAssegnaConsulente"', body)
+        token = self.assignment_token(body)
+        payload = {'azione': 'assegna_consulente', 'commessa_id': job_id, 'csrf_token': token,
+                   'consulente_utente_id': self.users['misto'], 'note_assegnazione': ''}
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request(detail, dict(payload, csrf_token='invalid'))
+        self.assertEqual(error.exception.code, 403)
+        self.assertIn('Commessa non valida.', self.request(detail, dict(payload, commessa_id=int(job_id) + 1)))
+        self.assertIn('Seleziona un consulente valido.', self.request(
+            detail, dict(payload, consulente_utente_id=self.users['tecnico'])))
+        assigned = self.request(detail, payload)
+        expected_name = 'misto ' + self.prefix
+        self.assertIn('Consulente incaricato aggiornato correttamente.', assigned)
+        self.assertIn('Stato commessa', assigned)
+        self.assertIn(expected_name, assigned)
+        self.assertNotIn('data-bs-target="#modalAssegnaConsulente"', assigned)
+        self.assertNotIn('data-commessa-id="' + job_id + '"', self.request('bacheca.php'))
+        duplicate = dict(payload, consulente_utente_id=self.users['consulente'], note_assegnazione='Ignorata')
+        self.assertIn('Commessa aggiudicata non trovata.', self.request(detail, duplicate))
+        self.assert_assignment(job_id, 'misto', None, 'Solo offerta')
+        try:
+            self.login_as('misto')
+            self.assertIn(company['ragione_sociale'], self.request('bacheca.php'))
+        finally:
+            self.login_as('admin')
+
+    def test_assignment_checks_award_legacy_name_and_role(self):
+        import urllib.error
+        job_id, offer_id = self.production_fixture(self.prefix + 'assegnazione', user=None)
+        detail = 'commesse.php?edit=' + job_id
+        body = self.request(detail)
+        self.assertIn('Non assegnato', body)
+        self.assertIn('Assegnazione disponibile solo per offerte aggiudicate.', body)
+        self.assertNotIn('data-bs-target="#modalAssegnaConsulente"', body)
+        token = self.assignment_token(self.request('bacheca.php'))
+        payload = {'azione': 'assegna_consulente', 'commessa_id': job_id, 'csrf_token': token,
+                   'consulente_utente_id': self.users['consulente']}
+        self.assertIn('Commessa aggiudicata non trovata.', self.request('bacheca.php', payload))
+        self.sql(f"UPDATE offerte SET stato='Aggiudicata' WHERE id={offer_id}")
+        self.sql(f"UPDATE commesse SET consulente_nome='Nome Storico' WHERE id={job_id}")
+        body = self.request(detail)
+        self.assertIn('Nome Storico', body)
+        self.assertNotIn('data-bs-target="#modalAssegnaConsulente"', body)
+        self.assertNotIn('data-commessa-id="' + job_id + '"', self.request('bacheca.php'))
+        self.assertIn('Commessa aggiudicata non trovata.', self.request('bacheca.php', payload))
+        self.assertEqual(self.sql(f'SELECT consulente_nome FROM commesse WHERE id={job_id}'), 'Nome Storico')
+        self.sql(f"UPDATE commesse SET consulente_nome='N/D' WHERE id={job_id}")
+        # The secondary role enables assignment. Revoking it must invalidate the action
+        # even with the still-valid CSRF token from the same session.
+        tech = self.users['tecnico']
+        self.sql(f"INSERT INTO utenti_ruoli (utente_id, ruolo) VALUES ({tech}, 'Responsabile di Area')")
+        try:
+            self.login_as('tecnico')
+            payload['csrf_token'] = self.assignment_token(self.request(detail))
+            self.sql(f"DELETE FROM utenti_ruoli WHERE utente_id={tech} AND ruolo='Responsabile di Area'")
+            self.assertNotIn('data-bs-target="#modalAssegnaConsulente"', self.request(detail))
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(detail, payload)
+            self.assertEqual(error.exception.code, 403)
+            self.assertEqual(self.sql(f'SELECT consulente_utente_id IS NULL FROM commesse WHERE id={job_id}'), '1')
+        finally:
+            self.sql(f"DELETE FROM utenti_ruoli WHERE utente_id={tech} AND ruolo='Responsabile di Area'")
+            self.login_as('admin')
 
     def test_production_period_filters_and_italian_calendar(self):
         import datetime
