@@ -3,6 +3,7 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/company.php';
+protectCompanyForms();
 
 $TIPOLOGIE_AZIENDA = ['Promotore', 'Fornitore', 'Partner', 'Cliente'];
 $ETICHETTE_FILE = ['Amministrazione', 'Commerciale', 'Produzione'];
@@ -54,7 +55,7 @@ $pdo->exec(
         id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         partita_iva VARCHAR(11) NULL UNIQUE,
         codice_fiscale VARCHAR(16) NULL,
-        ragione_sociale VARCHAR(30) NOT NULL,
+        ragione_sociale VARCHAR(60) NOT NULL,
         iban VARCHAR(34) NULL,
         tipologia_azienda VARCHAR(255) NOT NULL,
         codice_fatturazione VARCHAR(50) NULL,
@@ -353,8 +354,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-        if ($ragioneSociale === '' || mb_strlen($ragioneSociale) > 30) {
-            $errors[] = 'Ragione Sociale obbligatoria e massimo 30 caratteri.';
+        if ($ragioneSociale === '' || mb_strlen($ragioneSociale) > 60) {
+            $errors[] = 'Ragione Sociale obbligatoria e massimo 60 caratteri.';
         }
 
         if ($iban !== '' && !preg_match('/^[A-Z]{2}[0-9A-Z]{13,32}$/', $iban)) {
@@ -718,6 +719,7 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                     <div class="card-header"><?= $editId > 0 ? 'Modifica Azienda' : 'Nuova Azienda' ?></div>
                     <div class="card-body">
                         <form method="post" class="row g-3">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>">
                             <input type="hidden" name="azione" value="save">
                             <input type="hidden" name="id" value="<?= (int)($formData['id'] ?? 0) ?>">
 
@@ -731,7 +733,7 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                             </div>
                             <div class="col-md-4">
                                 <label class="form-label">Ragione Sociale *</label>
-                                <input class="form-control" name="ragione_sociale" maxlength="30" required value="<?= htmlspecialchars($formData['ragione_sociale'] ?? '') ?>">
+                                <input class="form-control" name="ragione_sociale" maxlength="60" required value="<?= htmlspecialchars($formData['ragione_sociale'] ?? '') ?>">
                             </div>
                             <div class="col-md-4">
                                 <label class="form-label">IBAN</label>
@@ -1050,6 +1052,7 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                     <div class="card-header">Documenti Azienda</div>
                     <div class="card-body">
                         <form method="post" enctype="multipart/form-data" class="row g-2 mb-3 align-items-end">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>">
                             <input type="hidden" name="azione" value="upload_file">
                             <input type="hidden" name="id" value="<?= (int)$aziendaInVisualizzazione['id'] ?>">
                             <div class="col-md-5">
@@ -1243,6 +1246,7 @@ $referentiFormJson = json_encode($referentiForm, JSON_HEX_TAG | JSON_HEX_APOS | 
                                         <a class="btn btn-sm btn-outline-secondary" href="aziende.php?view=<?= (int)$azienda['id'] ?>">Visualizza</a>
                                         <a class="btn btn-sm btn-outline-primary" href="aziende.php?edit=<?= (int)$azienda['id'] ?>">Modifica</a>
                                         <form method="post" onsubmit="return confirm('Confermi eliminazione azienda?');">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>">
                                             <input type="hidden" name="azione" value="delete">
                                             <input type="hidden" name="id" value="<?= (int)$azienda['id'] ?>">
                                             <button class="btn btn-sm btn-outline-danger" type="submit">Elimina</button>

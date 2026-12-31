@@ -3,6 +3,7 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/company.php';
+protectCompanyForms();
 require_once __DIR__ . '/includes/offerte_schema.php';
 
 $SERVIZI = [
@@ -63,7 +64,7 @@ function creaAziendaRapida(PDO $pdo, array $input): array
     $errors = companyIdentifierErrors($pdo, $partitaIva, $codiceFiscale);
     if ($categoria !== '' && !in_array($categoria, AZIENDA_SETTORI, true)) $errors[] = 'Settore di Attività non valido.';
     if ($rcoId !== null && !in_array($rcoId, array_column(companyRcoUsers($pdo), 'id'))) $errors[] = 'RCO non valido.';
-    if ($ragioneSociale === '') $errors[] = 'Ragione sociale obbligatoria.';
+    if ($ragioneSociale === '' || mb_strlen($ragioneSociale) > 60) $errors[] = 'Ragione Sociale obbligatoria e massimo 60 caratteri.';
     if (!$tipologieValide) $errors[] = 'Seleziona almeno una tipologia azienda.';
     if (!in_array($organicoMedio, $ORGANICO_OPTIONS, true)) $errors[] = 'Organico medio non valido.';
     if (!in_array($fatturatoRaw, $FATTURATO_OPTIONS, true)) $errors[] = 'Fatturato non valido.';
@@ -75,7 +76,7 @@ function creaAziendaRapida(PDO $pdo, array $input): array
     );
     $stmt->execute([
         ':partita_iva' => $partitaIva !== '' ? $partitaIva : null,
-        ':ragione_sociale' => mb_substr($ragioneSociale, 0, 30),
+        ':ragione_sociale' => $ragioneSociale,
         ':tipologia_azienda' => implode(',', $tipologieValide),
         ':organico_medio' => mb_substr($organicoMedio, 0, 30),
         ':fatturato' => $fatturatoRaw,
@@ -100,7 +101,7 @@ function creaAziendaRapida(PDO $pdo, array $input): array
         ':principali_prodotti' => trim((string) ($input['principali_prodotti'] ?? '')) ?: null,
         ':note' => trim((string) ($input['note'] ?? '')) ?: null,
     ]);
-    return ['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'ragione_sociale' => mb_substr($ragioneSociale, 0, 30)];
+    return ['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'ragione_sociale' => $ragioneSociale];
 }
 
 function sediAziendaOpzioni(PDO $pdo, int $aziendaId): array
@@ -582,6 +583,7 @@ renderHeader('Simplex - Offerte');
     <div class="card-header">Documenti Offerta</div>
     <div class="card-body">
         <form method="post" enctype="multipart/form-data" class="row g-2 mb-3">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>">
             <input type="hidden" name="azione" value="upload_file">
             <input type="hidden" name="id" value="<?= (int)$offertaPerFile['id'] ?>">
             <div class="col-md-9"><input type="file" class="form-control" name="allegato" required></div>
@@ -612,7 +614,8 @@ renderHeader('Simplex - Offerte');
 <?php endif; ?>
 
 <?php if($action==='new'||$editId>0): ?>
-<div class="card mb-4"><div class="card-header"><?= $editId>0?'Modifica Offerta':'Nuova Offerta' ?></div><div class="card-body"><form method="post" class="row g-3" id="form-offerta"><input type="hidden" name="azione" value="save"><input type="hidden" name="id" value="<?= (int)($formData['id']??0) ?>">
+<div class="card mb-4"><div class="card-header"><?= $editId>0?'Modifica Offerta':'Nuova Offerta' ?></div><div class="card-body"><form method="post" class="row g-3" id="form-offerta">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>"><input type="hidden" name="azione" value="save"><input type="hidden" name="id" value="<?= (int)($formData['id']??0) ?>">
 <?php if ($editId > 0): ?>
 <div class="col-md-4"><label class="form-label">Protocollo</label><input class="form-control" value="<?= htmlspecialchars($formData['protocollo'] ?? '-') ?>" readonly></div>
 <?php endif; ?>
@@ -701,7 +704,8 @@ renderHeader('Simplex - Offerte');
         <?php endif; ?>
     </td>
     <td><?= htmlspecialchars($offerta['commessa_consulente']??'-') ?></td>
-    <td><div class="d-flex gap-1"><a class="btn btn-sm btn-outline-primary" href="offerte.php?edit=<?= (int)$offerta['id'] ?>" title="Modifica" aria-label="Modifica"><?= menuIcon('Modifica') ?></a><a class="btn btn-sm btn-outline-dark" href="lavorazioni.php?offerta_id=<?= (int)$offerta['id'] ?>" title="Lavorazioni" aria-label="Lavorazioni"><?= menuIcon('Lavorazioni') ?></a><form method="post" onsubmit="return confirm('Confermi eliminazione offerta?');"><input type="hidden" name="azione" value="delete"><input type="hidden" name="id" value="<?= (int)$offerta['id'] ?>"><button class="btn btn-sm btn-outline-danger" type="submit" title="Elimina" aria-label="Elimina"><?= menuIcon('Elimina') ?></button></form></div></td>
+    <td><div class="d-flex gap-1"><a class="btn btn-sm btn-outline-primary" href="offerte.php?edit=<?= (int)$offerta['id'] ?>" title="Modifica" aria-label="Modifica"><?= menuIcon('Modifica') ?></a><a class="btn btn-sm btn-outline-dark" href="lavorazioni.php?offerta_id=<?= (int)$offerta['id'] ?>" title="Lavorazioni" aria-label="Lavorazioni"><?= menuIcon('Lavorazioni') ?></a><form method="post" onsubmit="return confirm('Confermi eliminazione offerta?');">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>"><input type="hidden" name="azione" value="delete"><input type="hidden" name="id" value="<?= (int)$offerta['id'] ?>"><button class="btn btn-sm btn-outline-danger" type="submit" title="Elimina" aria-label="Elimina"><?= menuIcon('Elimina') ?></button></form></div></td>
 </tr>
 <?php endforeach; ?>
 </tbody></table></div></div>
@@ -712,6 +716,7 @@ renderHeader('Simplex - Offerte');
   <div class="modal-dialog modal-lg">
     <div class="modal-content">
       <form id="formNuovaAzienda">
+<input type="hidden" name="csrf_company" value="<?= $_SESSION['csrf_company'] ?>">
         <div class="modal-header">
           <h5 class="modal-title">Nuova Azienda</h5>
           <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -722,7 +727,7 @@ renderHeader('Simplex - Offerte');
           <div class="row g-2">
             <div class="col-md-4"><label class="form-label">Partita IVA</label><input class="form-control" name="partita_iva" maxlength="11"><div class="form-text">Usata per verificare che l'azienda non sia già presente.</div></div>
             <div class="col-md-4"><label class="form-label">Codice Fiscale (obbligatorio senza Partita IVA)</label><input class="form-control" name="codice_fiscale" maxlength="16"></div>
-            <div class="col-md-4"><label class="form-label">Ragione Sociale *</label><input class="form-control" name="ragione_sociale" maxlength="30" required></div>
+            <div class="col-md-4"><label class="form-label">Ragione Sociale *</label><input class="form-control" name="ragione_sociale" maxlength="60" required></div>
             <div class="col-md-6"><label class="form-label">Tipologia Azienda *</label><select class="form-select" name="tipologia_azienda[]" multiple required><?php foreach($TIPOLOGIE_AZIENDA as $tip): ?><option value="<?= htmlspecialchars($tip) ?>"><?= htmlspecialchars($tip) ?></option><?php endforeach; ?></select></div>
             <div class="col-md-3">
               <label class="form-label">Numero di Dipendenti *</label>

@@ -11,6 +11,7 @@ if (!isLoggedIn()) {
 }
 
 ensureOfferJobSchema($pdo);
+require_once __DIR__ . '/includes/economia.php';
 
 $pdo->exec("CREATE TABLE IF NOT EXISTS commesse_file (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -86,6 +87,7 @@ if ($editId > 0) {
     $stmtEdit = $pdo->prepare('SELECT id FROM commesse WHERE id = :id');
     $stmtEdit->execute([':id' => $editId]);
     $commessaInModifica = $stmtEdit->fetch();
+    if ($commessaInModifica) ensureExpenseSchema($pdo);
 
     if (!$commessaInModifica) {
         $errors[] = 'Commessa non trovata.';
@@ -95,6 +97,26 @@ if ($editId > 0) {
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $azione = $_POST['azione'] ?? '';
+
+    if (in_array($azione, ['spesa', 'upload_file'], true)
+        && (!is_string($_POST['csrf_token'] ?? null) || !hash_equals($_SESSION['csrf_consuntivo'], $_POST['csrf_token']))) {
+        http_response_code(403);
+        exit('Richiesta non valida.');
+    }
+    if ($azione === 'spesa') {
+        if (!$commessaInModifica || (string)$editId !== ($_POST['id'] ?? '')) {
+            http_response_code(404);
+            exit('Commessa non trovata.');
+        }
+        try {
+            saveExpense($pdo, $editId, $_POST);
+        } catch (InvalidArgumentException $e) {
+            http_response_code(422);
+            exit($e->getMessage());
+        }
+        require __DIR__ . '/includes/spese.php';
+        exit;
+    }
 
     if ($azione === 'save_consuntivi') {
         if (!hash_equals($_SESSION['csrf_consuntivo'], (string)($_POST['csrf_token'] ?? ''))) {
@@ -121,7 +143,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $fields = consuntivoFields();
                 $columns = implode(', ', $fields);
                 $placeholders = ':' . implode(', :', $fields);
-                $updates = implode(', ', array_map(fn($field) => "$field = VALUES($field)", $fields));
+                $updates = implode(', ', array_map(fn($field) =>
+                    in_array($field, ['ore_studio', 'data_prevista'], true)
+                        ? "$field = COALESCE(VALUES($field), $field)"
+                        : "$field = VALUES($field)", $fields));
                 $pdo->beginTransaction();
                 try {
                     // Un salvataggio concorrente dell'offerta potrebbe aver archiviato la riga.
@@ -215,10 +240,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 if ($editId > 0) {
     $stmtEdit = $pdo->prepare(
         "SELECT c.*, o.servizio AS offerta_servizio, o.stato AS offerta_stato,
+                o.protocollo AS offerta_protocollo, COALESCE(ac.id, ao.id) AS cliente_id,
+                COALESCE(ac.ragione_sociale, ao.ragione_sociale) AS cliente_nome,
                 COALESCE(NULLIF(TRIM(CONCAT(u.nome, ' ', u.cognome)), ''), " . ASSIGNMENT_NAME_SQL . ") AS incaricato,
                 " . ASSIGNED_USER_SQL . " AS assegnato_a, " . ASSIGNABLE_SQL . " AS assegnabile
          FROM commesse c
          LEFT JOIN offerte o ON o.id = c.offerta_id
+         LEFT JOIN aziende ac ON ac.id = c.azienda_cliente_id
+         LEFT JOIN aziende ao ON ao.id = o.azienda_id
          LEFT JOIN utenti u ON u.id = c.consulente_utente_id
          WHERE c.id = :id"
     );
@@ -414,6 +443,16 @@ renderHeader('Simplex - ' . $titoloCommessa);
 
             <?php if ($commessaInModifica): ?>
                 <div class="card mb-4"><div class="card-body d-flex flex-wrap gap-3 align-items-center">
+                    <div><strong>Azienda destinataria:</strong>
+                        <?php if ($commessaInModifica['cliente_id']): ?>
+                            <a href="aziende.php?view=<?= (int)$commessaInModifica['cliente_id'] ?>"><?= htmlspecialchars($commessaInModifica['cliente_nome']) ?></a>
+                        <?php else: ?>–<?php endif; ?>
+                    </div>
+                    <div><strong>Offerta di riferimento:</strong>
+                        <?php if ($commessaInModifica['offerta_protocollo']): ?>
+                            <a href="offerte.php?view=<?= (int)$commessaInModifica['offerta_id'] ?>"><?= htmlspecialchars($commessaInModifica['offerta_protocollo']) ?></a>
+                        <?php else: ?>–<?php endif; ?>
+                    </div>
                     <strong>Stato commessa: <?= htmlspecialchars($commessaInModifica['stato']) ?></strong>
                     <div class="flex-grow-1 text-break">
                         <strong>Consulente incaricato:</strong>
@@ -509,11 +548,13 @@ renderHeader('Simplex - ' . $titoloCommessa);
                 </div>
 
                 <?php require __DIR__ . '/includes/consuntivo_form.php'; ?>
+                <?php require __DIR__ . '/includes/economia_form.php'; ?>
 
                 <div class="card mb-4">
                     <div class="card-header">File della commessa</div>
                     <div class="card-body">
                         <form method="post" enctype="multipart/form-data" class="row g-2 mb-3">
+                            <input type="hidden" name="csrf_token" value="<?= $_SESSION['csrf_consuntivo'] ?>">
                             <input type="hidden" name="azione" value="upload_file"><input type="hidden" name="id" value="<?= (int)$commessaInModifica['id'] ?>">
                             <div class="col-md-9"><input type="file" class="form-control" name="allegato" required></div>
                             <div class="col-md-3 d-grid"><button class="btn btn-outline-primary" type="submit">Carica file</button></div>
