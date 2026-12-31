@@ -57,3 +57,37 @@ body {
     border-color: var(--bs-primary);
     color: var(--bs-primary-text-emphasis);
 }
+
+@media (max-width: 767.98px) {
+    #elenco-spese table, #elenco-spese tbody, #elenco-spese tfoot {
+        display: block;
+    }
+    #elenco-spese thead, #elenco-spese tfoot td, #elenco-spese td:empty {
+        display: none;
+    }
+    #elenco-spese tr {
+        display: block;
+        padding: .5rem;
+        border-bottom: 1px solid var(--bs-border-color);
+    }
+    #elenco-spese td:not(:empty) {
+        display: block;
+        text-align: right;
+        overflow-wrap: anywhere;
+        border: 0;
+    }
+    #elenco-spese td::before {
+        content: attr(data-label);
+        float: left;
+        margin-right: .75rem;
+        font-weight: 600;
+    }
+    #elenco-spese tfoot tr {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+    }
+    #elenco-spese tfoot th {
+        border: 0;
+    }
+}

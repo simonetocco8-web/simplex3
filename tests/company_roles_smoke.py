@@ -52,6 +52,8 @@ class CompanyRolesSmoke(unittest.TestCase):
 
     @classmethod
     def request(cls, page, data=None):
+        if data and page.split('?')[0] in ('aziende.php', 'offerte.php') and 'csrf_company' not in data:
+            data = dict(data, csrf_company=cls.company_token)
         encoded = None if data is None else urllib.parse.urlencode(data, doseq=True).encode()
         with cls.client.open('http://127.0.0.1:8000/' + page, encoded, timeout=20) as response:
             body = response.read().decode()
@@ -59,6 +61,9 @@ class CompanyRolesSmoke(unittest.TestCase):
                 'Fatal error', 'Warning:', 'SQLSTATE[', 'Errore connessione database',
             )):
                 raise AssertionError('HTTP/PHP failure: ' + page)
+            token = re.search(r'name="csrf_company" value="([^"]+)"', body)
+            if token:
+                cls.company_token = token.group(1)
             return body
 
     @classmethod
@@ -93,7 +98,7 @@ class CompanyRolesSmoke(unittest.TestCase):
             ('misto', ['Tecnico Esperto', 'Promotore', 'Consulente']),
         ]:
             cls.create_user(suffix, roles)
-        cls.request('aziende.php')
+        cls.request('aziende.php?action=new')
 
     @classmethod
     def cleanup(cls):
@@ -128,6 +133,87 @@ class CompanyRolesSmoke(unittest.TestCase):
                        f"FROM aziende WHERE partita_iva='{data['partita_iva']}'")
         self.assertTrue(row, 'Company was not saved')
         return json.loads(row)
+
+    def test_company_sixty_characters(self):
+        import urllib.error
+        data = self.company_data()
+        name = self.prefix.ljust(60, 'è')
+        data['ragione_sociale'] = name
+        company = self.save_company(data)
+        self.assertEqual(self.sql(f"SELECT ragione_sociale FROM aziende WHERE id={company['id']}"), name)
+        data = self.company_data()
+        data['ragione_sociale'] = name + 'à'
+        self.assertIn('massimo 60 caratteri', self.request('aziende.php?action=new', data))
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request('aziende.php?action=new', dict(data, csrf_company=''))
+        self.assertEqual(error.exception.code, 403)
+        _, quick = self.quick_company(ragione_sociale=name)
+        self.assertTrue(quick['ok'])
+        self.assertEqual(self.sql(f"SELECT ragione_sociale FROM aziende WHERE id={quick['id']}"), name)
+        self.assertFalse(self.quick_company(ragione_sociale=name+'a')[1]['ok'])
+
+    def test_job_expenses(self):
+        import urllib.error
+        offer, job, (moment,) = self.create_sync_offer()
+        detail = 'commesse.php?edit=' + job
+        body = self.request(detail)
+        self.assertNotIn('Compenso Promotore/Segnalatore', body)
+        self.assertNotIn('cons-studio-', body)
+        for link in ['aziende.php?view=' + offer['azienda_id'], 'offerte.php?view=' + offer['id']]:
+            self.assertIn('href="' + link + '"', body)
+            self.assertIn(self.prefix, self.request(link))
+        token = re.search(r'name="csrf_token" value="([^"]+)"', body).group(1)
+        payload = dict(azione='spesa', id=job, csrf_token=token, voce='0')
+        self.sql("INSERT INTO fatture (commessa_id,momento_id,numero,anno_riferimento,importo,pagata) "
+                 f"VALUES ({job},{moment},'spese-{job}',2026,250,1);"
+                 "INSERT INTO pagamenti (fattura_id,data_pagamento,modalita_pagamento) VALUES (LAST_INSERT_ID(),'2026-11-05','Bonifico')")
+        accounting = f"SELECT f.*, p.* FROM fatture f JOIN pagamenti p ON p.fattura_id=f.id WHERE f.commessa_id={job}"
+        before = self.sql(accounting)
+        self.assertTrue(before)
+        trip = dict(payload, tipo='trasferta', luogo_partenza='Ricadi', luogo_arrivo='Vibo Valentia',
+                    km_totali='100', costo_km='0,45', data_trasferta='2027-01-10', costo_totale='1')
+        manual = dict(payload, tipo='spesa', data_spesa='2027-01-12', descrizione='Materiale', importo='120,00')
+        for change, code in [({'csrf_token':'bad'},403), ({'km_totali':'-2'},422), ({'costo_km':'1.12345'},422)]:
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                self.request(detail, dict(trip, **change))
+            self.assertEqual(e.exception.code, code)
+        self.assertIn('data-sum="4500"', self.request(detail, trip))
+        trip['voce'] = self.sql(f'SELECT id FROM commessa_spese_trasferta WHERE commessa_id={job}')
+        two = self.request(detail, dict(trip, voce=0, km_totali='125', costo_km='0.4567', data_trasferta='2027-01-15'))
+        for value in ('57,09 €', '225,00', 'data-sum="10209"'):
+            self.assertIn(value, two)
+        self.assertIn('data-sum="8409"', self.request(detail, dict(trip, km_totali=60)))
+        self.assertIn('data-sum="5709"', self.request(detail, dict(trip, elimina=1)))
+        self.assertIn('data-sum="12000"', self.request(detail, manual))
+        manual['voce'] = self.sql(f'SELECT id FROM commessa_ulteriori_spese WHERE commessa_id={job}')
+        self.assertIn('data-sum="35000"', self.request(detail, dict(manual, importo='350')))
+        _, other, _ = self.create_sync_offer()
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.request('commesse.php?edit='+other, dict(manual, id=other, importo=1))
+        self.assertEqual(e.exception.code, 422)
+        self.assertIn('data-sum="0"', self.request(detail, dict(manual, elimina=1)))
+        self.request(detail, dict(manual, voce=0))
+        _, promoter = self.quick_company(**{'tipologia_azienda[]':['Promotore']})
+        edit = 'offerte.php?edit=' + offer['id']
+        offer.update(promotore_azienda_id=promoter['id'], commissione_tipo='euro', commissione_valore=300,
+                     sconto_percentuale=20)
+        offer['momento_costo_totale[]'] = ['6250']
+        for mode, value, total in [('euro',300,42000), ('percentuale',10,62000), ('','',12000)]:
+            offer.update(commissione_tipo=mode, commissione_valore=value)
+            self.assertIn('Offerta aggiornata correttamente', self.request(edit, offer))
+            body = self.request(detail)
+            self.assertEqual(body.count('Compenso Promotore/Segnalatore'), int(bool(mode)))
+            self.assertIn(f'data-sum="{total}"', body)
+            self.assertIn('data-sum="5709"', body)
+        self.sql("UPDATE commessa_momenti_consuntivo SET ore_studio='03:30',data_prevista='2027-01-04' "
+                 f"WHERE momento_id={moment}")
+        actual = dict(id=moment, data_momento='2026-11-03', tipologia='Verifica',
+                      valore_giornaliero_uomo=100, costo_totale=4200, giorni=1, ore=6, numero_incontri=3)
+        self.assertIn('salvati correttamente', self.request(detail, self.consuntivo_payload(job, token, [actual])))
+        self.assertEqual(self.sql(f"SELECT ore_studio,data_prevista FROM commessa_momenti_consuntivo WHERE momento_id={moment}"),
+                         '03:30\t2027-01-04')
+
+        self.assertEqual(self.sql(accounting), before)
 
     def test_new_form(self):
         body = self.request('aziende.php?action=new')
@@ -273,7 +359,7 @@ class CompanyRolesSmoke(unittest.TestCase):
 
         def upload(label):
             boundary = secrets.token_hex(18)
-            fields = {'azione': 'upload_file', 'id': company_id, 'etichetta': label}
+            fields = {'csrf_company': self.company_token, 'azione': 'upload_file', 'id': company_id, 'etichetta': label}
             parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
                      for k, v in fields.items()]
             parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="allegato"; '
@@ -525,6 +611,7 @@ class CompanyRolesSmoke(unittest.TestCase):
     def login_as(self, suffix):
         self.request('logout.php')
         self.request('login.php', {'identifier': self.prefix + suffix, 'password': self.password})
+        self.request('aziende.php?action=new')
 
     def test_offer_status_and_award_without_area(self):
         form = self.request('offerte.php?action=new')

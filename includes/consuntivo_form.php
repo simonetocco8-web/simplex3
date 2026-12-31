@@ -11,7 +11,7 @@ $actualTotal = 0;
     <h3 class="card-header h6" id="consuntivo-title">Momenti a Consuntivo</h3>
     <div class="card-body">
         <p class="text-muted">Valori iniziali ereditati dai Momenti di Lavorazione. Modifica e salva i valori effettivi.
-            Differenza = preventivo − consuntivo: un risparmio è verde, uno sforamento è rosso.
+            Delta = preventivo − consuntivo: un risparmio è verde, uno sforamento è rosso.
             Il Costo Totale è modificabile direttamente; il pulsante di calcolo usa tariffa × (giorni + ore / 8).</p>
         <?php if (!$momentiCommessa): ?>
             <p class="mb-0">Nessun momento di lavorazione da consuntivare.</p>
@@ -24,7 +24,6 @@ $actualTotal = 0;
                 <table class="table table-sm table-bordered align-middle">
                     <thead><tr><th>Data / Tipologia</th>
                         <?php foreach ($numericFields as $label): ?><th><?= htmlspecialchars($label) ?></th><?php endforeach; ?>
-                        <th>Ore di studio / Data prevista</th>
                     </tr></thead>
                     <tbody>
                     <?php foreach ($momentiCommessa as $planned):
@@ -64,13 +63,6 @@ $actualTotal = 0;
                             <?php if ($field === 'costo_totale'): ?><button type="button" class="btn btn-sm btn-outline-secondary mt-1" data-calculate-cost>Calcola costo</button><?php endif; ?>
                         </td>
                         <?php endforeach; ?>
-                        <td style="min-width: 170px">
-                            <div class="small text-muted">Preventivo: <?= htmlspecialchars($planned['ore_studio'] ?? '-') ?> · <?= htmlspecialchars(formatDateIt($planned['data_prevista'])) ?></div>
-                            <label class="small" for="cons-studio-<?= $momentId ?>">Ore di studio</label>
-                            <input class="form-control form-control-sm" id="cons-studio-<?= $momentId ?>" name="consuntivi[<?= $momentId ?>][ore_studio]" maxlength="5" placeholder="Ore o HH:MM" value="<?= htmlspecialchars($actual['ore_studio'] ?? '') ?>">
-                            <label class="small" for="cons-prevista-<?= $momentId ?>">Data prevista</label>
-                            <input type="date" class="form-control form-control-sm" id="cons-prevista-<?= $momentId ?>" name="consuntivi[<?= $momentId ?>][data_prevista]" value="<?= htmlspecialchars($actual['data_prevista'] ?? '') ?>">
-                        </td>
                     </tr>
                     <?php endforeach; ?>
                     </tbody>
@@ -80,7 +72,7 @@ $actualTotal = 0;
             <div class="d-flex flex-wrap gap-4 my-3" aria-live="polite">
                 <div>Totale preventivo: <strong id="consuntivo-preventivo" data-cents="<?= $plannedTotal ?>">€ <?= number_format($plannedTotal / 100, 2, ',', '.') ?></strong></div>
                 <div>Totale consuntivo: <strong id="consuntivo-totale">€ <?= number_format($actualTotal / 100, 2, ',', '.') ?></strong></div>
-                <div>Differenza totale: <strong id="consuntivo-differenza" class="<?= consuntivoDeltaClass($totalDelta) ?>">€ <?= consuntivoFormat($totalDelta) ?></strong></div>
+                <div>Delta: <strong id="consuntivo-differenza" class="<?= consuntivoDeltaClass($totalDelta) ?>">€ <?= consuntivoFormat($totalDelta) ?></strong></div>
             </div>
             <button class="btn btn-primary" type="submit">Salva Momenti a Consuntivo</button>
         </form>
@@ -159,6 +151,7 @@ $actualTotal = 0;
             actualTotal += cents(row.querySelector('[data-field="costo_totale"]').value);
         });
         document.getElementById('consuntivo-totale').textContent = '€ ' + format(actualTotal / 100);
+        document.getElementById('economia')?.dispatchEvent(new CustomEvent('consuntivo', {detail: actualTotal}));
         paint(document.getElementById('consuntivo-differenza'), Number(document.getElementById('consuntivo-preventivo').dataset.cents) - actualTotal, true);
     }
     form.addEventListener('input', update);

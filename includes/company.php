@@ -7,8 +7,29 @@ const AZIENDA_SETTORI = [
     'Manifatturiero', 'Sanità', 'Trasporti', 'Turismo', 'P.A',
 ];
 
+function protectCompanyForms(): void
+{
+    $_SESSION['csrf_company'] ??= bin2hex(random_bytes(32));
+    if ($_SERVER['REQUEST_METHOD'] === 'POST' && isLoggedIn()) {
+        $token = $_POST['csrf_company'] ?? null;
+        if (!is_string($token) || !hash_equals($_SESSION['csrf_company'], $token)) {
+            http_response_code(403);
+            exit('Richiesta non valida.');
+        }
+    }
+}
+
 function ensureCompanyIdentifiers(PDO $pdo): void
 {
+    $name = $pdo->query("SHOW FULL COLUMNS FROM aziende LIKE 'ragione_sociale'")->fetch();
+    if ($name && preg_match('/^varchar\((\d+)\)$/i', $name['Type'], $match) && $match[1] < 60 && !$name['Extra']) {
+        $collation = $name['Collation'];
+        $charset = explode('_', $collation)[0];
+        $pdo->exec("ALTER TABLE aziende MODIFY ragione_sociale VARCHAR(60) CHARACTER SET $charset COLLATE $collation"
+            . ($name['Null'] === 'YES' ? ' NULL' : ' NOT NULL')
+            . ($name['Default'] === null ? '' : ' DEFAULT ' . $pdo->quote($name['Default']))
+            . ' COMMENT ' . $pdo->quote($name['Comment']));
+    }
     $column = $pdo->query("SHOW COLUMNS FROM aziende LIKE 'partita_iva'")->fetch();
     if ($column && $column['Null'] === 'NO') {
         // NULL permits multiple companies identified exclusively by their fiscal code.
